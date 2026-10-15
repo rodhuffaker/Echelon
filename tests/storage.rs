@@ -372,6 +372,103 @@ fn import_gedcom_creates_people_aliases_and_links() {
 }
 
 #[test]
+fn events_and_sources_survive_reopen_with_citations_and_marriage_partner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.ech");
+    let mut store = Store::open(&path).unwrap();
+    let husband = store.add_person("Husband", None).unwrap();
+    let wife = store.add_person("Wife", None).unwrap();
+    let src = store
+        .add_source("1900 US Census", Some("roll 42, p. 7"))
+        .unwrap();
+    // Marriage links both spouses through one event and cites a source.
+    let marriage = store
+        .add_event(
+            "Marriage",
+            &husband.id,
+            Some(&wife.id),
+            Some("12 Jun 1899"),
+            Some("Boston"),
+            Some(&src.id),
+        )
+        .unwrap();
+    // Personal event, no partner, no source.
+    store
+        .add_event("Census", &husband.id, None, Some("1900"), None, None)
+        .unwrap();
+    drop(store);
+
+    let store = Store::open_existing(&path).unwrap();
+    let events = store.load_events().unwrap();
+    assert_eq!(events.len(), 2);
+    let m = events.iter().find(|e| e.kind == "Marriage").unwrap();
+    assert_eq!(m.id, marriage.id);
+    assert_eq!(m.person, husband.id);
+    assert_eq!(m.partner.as_deref(), Some(wife.id.as_str()));
+    assert_eq!(m.place.as_deref(), Some("Boston"));
+    assert_eq!(m.source.as_deref(), Some(src.id.as_str()));
+    assert_eq!(
+        store.load_sources().unwrap()[0].detail.as_deref(),
+        Some("roll 42, p. 7")
+    );
+}
+
+#[test]
+fn deleting_source_keeps_events_but_clears_citation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("src.ech");
+    let mut store = Store::open(&path).unwrap();
+    let p = store.add_person("P", None).unwrap();
+    let src = store.add_source("Parish register", None).unwrap();
+    let ev = store
+        .add_event("Baptism", &p.id, None, None, None, Some(&src.id))
+        .unwrap();
+    store.delete_source(&src.id).unwrap();
+    let events = store.load_events().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, ev.id);
+    assert_eq!(events[0].source, None);
+    assert!(store.load_sources().unwrap().is_empty());
+}
+
+#[test]
+fn deleting_person_removes_their_events_including_as_partner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("del.ech");
+    let mut store = Store::open(&path).unwrap();
+    let a = store.add_person("A", None).unwrap();
+    let b = store.add_person("B", None).unwrap();
+    store
+        .add_event("Marriage", &a.id, Some(&b.id), None, None, None)
+        .unwrap();
+    store
+        .add_event("Census", &b.id, None, None, None, None)
+        .unwrap();
+    store.delete_person(&b.id).unwrap();
+    // Both events referenced B (as partner, then as person) and are gone.
+    assert!(store.load_events().unwrap().is_empty());
+    assert_eq!(store.load_people().unwrap().len(), 1);
+}
+
+#[test]
+fn event_rejects_self_partner_and_bad_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.ech");
+    let mut store = Store::open(&path).unwrap();
+    let p = store.add_person("P", None).unwrap();
+    assert!(
+        store
+            .add_event("Marriage", &p.id, Some(&p.id), None, None, None)
+            .is_err()
+    );
+    assert!(
+        store
+            .add_event("Census", &p.id, None, None, None, Some("S999"))
+            .is_err()
+    );
+}
+
+#[test]
 fn import_gedcom_is_additive_and_assigns_fresh_ids() {
     use echelon::gedcom;
     let dir = tempfile::tempdir().unwrap();

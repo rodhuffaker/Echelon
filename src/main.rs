@@ -36,7 +36,25 @@ struct EchelonApp {
     pending_switch: Option<(std::path::PathBuf, bool)>,
     pending_import: Option<std::path::PathBuf>,
     export_name: String,
+    picker_tab: PickerTab,
     show_tree: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickerTab {
+    Open,
+    New,
+    Import,
+    Export,
+}
+
+impl PickerTab {
+    const ALL: [(PickerTab, &'static str); 4] = [
+        (PickerTab::Open, "Open"),
+        (PickerTab::New, "New"),
+        (PickerTab::Import, "Import GEDCOM"),
+        (PickerTab::Export, "Export GEDCOM"),
+    ];
 }
 
 impl EchelonApp {
@@ -88,6 +106,7 @@ impl EchelonApp {
             pending_switch: None,
             pending_import: None,
             export_name: "echelon-export.ged".to_owned(),
+            picker_tab: PickerTab::Open,
             show_tree: false,
         }
     }
@@ -538,117 +557,236 @@ impl EchelonApp {
         let mut confirmed = false;
         let mut import_confirmed = false;
         let mut export_requested = false;
+        let pal = Palette::by_name(&self.theme_name);
         egui::Window::new("Choose an Echelon database")
             .open(&mut open)
-            .default_size([620.0, 520.0])
+            .default_size([560.0, 480.0])
+            .collapsible(false)
             .show(ctx, |ui| {
-                ui.label("Browse for an existing .db file, or create a new one in this folder.");
+                ui.spacing_mut().item_spacing.y = 10.0;
                 ui.horizontal(|ui| {
-                    if ui.button("Up").clicked() {
-                        if let Some(parent) = self.picker_dir.parent() { self.picker_dir = parent.to_path_buf(); }
+                    for (tab, label) in PickerTab::ALL {
+                        if ui.selectable_label(self.picker_tab == tab, label).clicked() {
+                            self.picker_tab = tab;
+                        }
                     }
-                    ui.monospace(self.picker_dir.display().to_string());
                 });
                 ui.separator();
-                match std::fs::read_dir(&self.picker_dir) {
-                    Ok(entries) => {
-                        let mut items: Vec<_> = entries.filter_map(Result::ok)
-                            .filter(|entry| entry.path().is_dir() || entry.path().extension().is_some_and(|ext| ext == "ech" || ext == "db" || ext == "sqlite"))
-                            .take(250).collect();
-                        items.sort_by_key(|entry| (!entry.path().is_dir(), entry.file_name()));
-                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                            for entry in items {
-                                let path = entry.path();
-                                let name = entry.file_name().to_string_lossy().into_owned();
-                                let label = if path.is_dir() { format!("[Folder] {name}") } else { format!("[Database] {name}") };
-                                if ui.button(label).clicked() {
-                                    if path.is_dir() { self.picker_dir = path; }
-                                    else { self.pending_switch = Some((path, false)); }
+
+                let browsing = matches!(
+                    self.picker_tab,
+                    PickerTab::Open | PickerTab::New | PickerTab::Import
+                );
+                if browsing {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Up").clicked()
+                            && let Some(parent) = self.picker_dir.parent()
+                        {
+                            self.picker_dir = parent.to_path_buf();
+                        }
+                        ui.label(
+                            egui::RichText::new(self.picker_dir.display().to_string())
+                                .monospace()
+                                .color(pal.muted),
+                        );
+                    });
+                }
+
+                match self.picker_tab {
+                    PickerTab::Open => {
+                        ui.label(
+                            egui::RichText::new("Pick a database to open, or a folder to browse.")
+                                .color(pal.muted),
+                        );
+                        card_frame(pal).show(ui, |ui| {
+                            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                                match std::fs::read_dir(&self.picker_dir) {
+                                    Ok(entries) => {
+                                        let mut items: Vec<_> = entries
+                                            .filter_map(Result::ok)
+                                            .filter(|e| {
+                                                e.path().is_dir()
+                                                    || e.path().extension().is_some_and(|x| {
+                                                        x == "ech" || x == "db" || x == "sqlite"
+                                                    })
+                                            })
+                                            .take(250)
+                                            .collect();
+                                        items.sort_by_key(|e| (!e.path().is_dir(), e.file_name()));
+                                        if items.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new("No databases or folders here.")
+                                                    .italics()
+                                                    .color(pal.muted),
+                                            );
+                                        }
+                                        for entry in items {
+                                            let path = entry.path();
+                                            let name =
+                                                entry.file_name().to_string_lossy().into_owned();
+                                            let is_dir = path.is_dir();
+                                            let text = if is_dir {
+                                                egui::RichText::new(format!("{name}/"))
+                                                    .color(pal.muted)
+                                            } else {
+                                                egui::RichText::new(name).color(pal.ink)
+                                            };
+                                            if ui.selectable_label(false, text).clicked() {
+                                                if is_dir {
+                                                    self.picker_dir = path;
+                                                } else {
+                                                    self.pending_switch = Some((path, false));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        ui.colored_label(
+                                            pal.accent_deep,
+                                            format!("Cannot read folder: {error}"),
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    PickerTab::New => {
+                        ui.label(
+                            egui::RichText::new("Create a new empty database in this folder.")
+                                .color(pal.muted),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.picker_new_name)
+                                    .hint_text("family.ech")
+                                    .desired_width(260.0),
+                            );
+                            if ui.button("Create").clicked() {
+                                let name = Path::new(&self.picker_new_name);
+                                if name.components().count() == 1
+                                    && name.file_name().is_some()
+                                    && name.extension().is_some_and(|ext| ext == "ech")
+                                {
+                                    self.pending_switch =
+                                        Some((self.picker_dir.join(name), true));
+                                } else {
+                                    self.notice =
+                                        "Use a filename ending in .ech (no folder separators)."
+                                            .into();
                                 }
                             }
                         });
                     }
-                    Err(error) => { ui.colored_label(egui::Color32::RED, format!("Cannot read folder: {error}")); }
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("New database filename:");
-                    ui.text_edit_singleline(&mut self.picker_new_name);
-                    if ui.button("Create…").clicked() {
-                        let name = Path::new(&self.picker_new_name);
-                        if name.components().count() == 1 && name.file_name().is_some()
-                            && name.extension().is_some_and(|ext| ext == "ech") {
-                            self.pending_switch = Some((self.picker_dir.join(name), true));
-                        } else {
-                            self.notice = "Use a filename ending in .ech (no folder separators).".into();
-                        }
-                    }
-                });
-                ui.separator();
-                ui.label("Import a GEDCOM (.ged) file into the CURRENT database (adds people, keeps existing ones):");
-                match std::fs::read_dir(&self.picker_dir) {
-                    Ok(entries) => {
-                        let mut geds: Vec<_> = entries
-                            .filter_map(Result::ok)
-                            .filter(|entry| {
-                                entry.path().extension().is_some_and(|ext| {
-                                    let ext = ext.to_ascii_lowercase();
-                                    ext == "ged" || ext == "gedcom"
-                                })
-                            })
-                            .take(250)
-                            .collect();
-                        geds.sort_by_key(|entry| entry.file_name());
-                        if geds.is_empty() {
-                            ui.weak("(No .ged files in this folder — use Up/Folder above to browse.)");
-                        } else {
+                    PickerTab::Import => {
+                        ui.label(egui::RichText::new(
+                            "Add people from a GEDCOM file into the CURRENT database. Nothing existing is deleted.",
+                        ).color(pal.muted));
+                        card_frame(pal).show(ui, |ui| {
                             egui::ScrollArea::vertical()
                                 .id_salt("ged_list")
-                                .max_height(120.0)
-                                .show(ui, |ui| {
-                                    for entry in geds {
-                                        let name = entry.file_name().to_string_lossy().into_owned();
-                                        if ui.button(format!("[GEDCOM] {name}")).clicked() {
-                                            self.pending_import = Some(entry.path());
+                                .max_height(280.0)
+                                .show(ui, |ui| match std::fs::read_dir(&self.picker_dir) {
+                                    Ok(entries) => {
+                                        let mut geds: Vec<_> = entries
+                                            .filter_map(Result::ok)
+                                            .filter(|e| {
+                                                e.path().extension().is_some_and(|x| {
+                                                    let x = x.to_ascii_lowercase();
+                                                    x == "ged" || x == "gedcom"
+                                                })
+                                            })
+                                            .take(250)
+                                            .collect();
+                                        geds.sort_by_key(|e| e.file_name());
+                                        if geds.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "No .ged files here — use Up to browse.",
+                                                )
+                                                .italics()
+                                                .color(pal.muted),
+                                            );
+                                        }
+                                        for entry in geds {
+                                            let name =
+                                                entry.file_name().to_string_lossy().into_owned();
+                                            if ui.selectable_label(false, name).clicked() {
+                                                self.pending_import = Some(entry.path());
+                                            }
                                         }
                                     }
+                                    Err(error) => {
+                                        ui.colored_label(
+                                            pal.accent_deep,
+                                            format!("Cannot read folder: {error}"),
+                                        );
+                                    }
                                 });
-                        }
+                        });
                     }
-                    Err(error) => {
-                        ui.colored_label(egui::Color32::RED, format!("Cannot read folder: {error}"));
+                    PickerTab::Export => {
+                        ui.label(
+                            egui::RichText::new(
+                                "Write the CURRENT database to a GEDCOM file in this folder.",
+                            )
+                            .color(pal.muted),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.export_name)
+                                    .hint_text("echelon-export.ged")
+                                    .desired_width(260.0),
+                            );
+                            if ui.button("Export").clicked() {
+                                export_requested = true;
+                            }
+                        });
                     }
                 }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Export current database to GEDCOM:");
-                    ui.text_edit_singleline(&mut self.export_name);
-                    if ui.button("Export…").clicked() {
-                        export_requested = true;
-                    }
-                });
-                if let Some(path) = self.pending_import.clone() {
+
+                if self.pending_import.is_some() || self.pending_switch.is_some() {
                     ui.separator();
+                }
+                if let Some(path) = self.pending_import.clone() {
                     ui.strong("Import this GEDCOM into the current database:");
-                    ui.monospace(path.display().to_string());
-                    ui.label("People and family links are ADDED; nothing existing is deleted.");
+                    ui.label(
+                        egui::RichText::new(path.display().to_string())
+                            .monospace()
+                            .color(pal.muted),
+                    );
                     ui.horizontal(|ui| {
                         if ui.button("Confirm import").clicked() {
                             import_confirmed = true;
                         }
-                        if ui.button("Cancel import").clicked() {
+                        if ui.button("Cancel").clicked() {
                             self.pending_import = None;
                         }
                     });
                 }
                 if let Some((path, create)) = &self.pending_switch {
-                    ui.separator();
-                    ui.strong(if *create { "Create and switch to:" } else { "Switch to:" });
-                    ui.monospace(path.display().to_string());
-                    ui.label("Unsaved text in the current form will be discarded. Saved people stay in their current database.");
+                    ui.strong(if *create {
+                        "Create and switch to:"
+                    } else {
+                        "Open this database:"
+                    });
+                    ui.label(
+                        egui::RichText::new(path.display().to_string())
+                            .monospace()
+                            .color(pal.muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Unsaved text in the current form will be discarded.",
+                        )
+                        .color(pal.muted),
+                    );
                     ui.horizontal(|ui| {
-                        if ui.button("Confirm switch").clicked() { confirmed = true; }
-                        if ui.button("Cancel switch").clicked() { self.pending_switch = None; }
+                        if ui.button("Confirm").clicked() {
+                            confirmed = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.pending_switch = None;
+                        }
                     });
                 }
             });

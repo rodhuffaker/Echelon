@@ -1,4 +1,4 @@
-use crate::Person;
+use crate::{Event, Person, Source};
 use rusqlite::{Connection, params};
 use std::path::{Path, PathBuf};
 
@@ -16,7 +16,7 @@ impl Store {
         check.prepare("SELECT id, name, birth_place FROM person LIMIT 0")?;
         check.prepare("SELECT parent_id, child_id FROM parent_child LIMIT 0")?;
         let version: i64 = check.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 3 {
+        if version > 4 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
@@ -32,7 +32,7 @@ impl Store {
         }
         let connection = Connection::open(path)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 3 {
+        if version > 4 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
@@ -89,6 +89,33 @@ impl Store {
                     "BEGIN IMMEDIATE;
                  ALTER TABLE person ADD COLUMN sex TEXT;
                  PRAGMA user_version = 3;
+                 COMMIT;",
+                )
+                .or_else(|error| {
+                    let _ = connection.execute_batch("ROLLBACK;");
+                    Err(error)
+                })?;
+        }
+        if version < 4 {
+            connection
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                 CREATE TABLE source (
+                    id INTEGER PRIMARY KEY,
+                    title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+                    detail TEXT
+                 );
+                 CREATE TABLE event (
+                    id INTEGER PRIMARY KEY,
+                    kind TEXT NOT NULL CHECK (length(trim(kind)) > 0),
+                    person_id INTEGER NOT NULL REFERENCES person(id),
+                    partner_id INTEGER REFERENCES person(id),
+                    date TEXT,
+                    place TEXT,
+                    source_id INTEGER REFERENCES source(id),
+                    CHECK (partner_id IS NULL OR partner_id <> person_id)
+                 );
+                 PRAGMA user_version = 4;
                  COMMIT;",
                 )
                 .or_else(|error| {
@@ -166,6 +193,10 @@ impl Store {
     pub fn delete_person(&mut self, id: &str) -> rusqlite::Result<()> {
         let db_id = parse_id(id)?;
         let tx = self.connection.transaction()?;
+        tx.execute(
+            "DELETE FROM event WHERE person_id = ?1 OR partner_id = ?1",
+            params![db_id],
+        )?;
         tx.execute(
             "DELETE FROM parent_child WHERE parent_id = ?1 OR child_id = ?1",
             params![db_id],
@@ -360,6 +391,192 @@ impl Store {
         stmt.query_map([id], |row| Ok(format!("I{}", row.get::<_, i64>(0)?)))?
             .collect()
     }
+
+    pub fn add_source(&mut self, title: &str, detail: Option<&str>) -> rusqlite::Result<Source> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "Source title cannot be empty".into(),
+            ));
+        }
+        self.connection.execute(
+            "INSERT INTO source(title, detail) VALUES (?1, ?2)",
+            params![title, clean_optional(detail)],
+        )?;
+        Ok(Source {
+            id: format!("S{}", self.connection.last_insert_rowid()),
+            title: title.to_owned(),
+            detail: clean_optional(detail).map(str::to_owned),
+        })
+    }
+
+    pub fn update_source(
+        &mut self,
+        id: &str,
+        title: &str,
+        detail: Option<&str>,
+    ) -> rusqlite::Result<Source> {
+        let db_id = parse_prefixed(id, 'S')?;
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "Source title cannot be empty".into(),
+            ));
+        }
+        let updated = self.connection.execute(
+            "UPDATE source SET title = ?1, detail = ?2 WHERE id = ?3",
+            params![title, clean_optional(detail), db_id],
+        )?;
+        if updated != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(Source {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            detail: clean_optional(detail).map(str::to_owned),
+        })
+    }
+
+    /// Delete a source; events citing it keep their data but lose the citation.
+    pub fn delete_source(&mut self, id: &str) -> rusqlite::Result<()> {
+        let db_id = parse_prefixed(id, 'S')?;
+        let tx = self.connection.transaction()?;
+        tx.execute(
+            "UPDATE event SET source_id = NULL WHERE source_id = ?1",
+            params![db_id],
+        )?;
+        let removed = tx.execute("DELETE FROM source WHERE id = ?1", params![db_id])?;
+        if removed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_sources(&self) -> rusqlite::Result<Vec<Source>> {
+        let mut stmt = self
+            .connection
+            .prepare("SELECT id, title, detail FROM source ORDER BY id")?;
+        stmt.query_map([], |row| {
+            Ok(Source {
+                id: format!("S{}", row.get::<_, i64>(0)?),
+                title: row.get(1)?,
+                detail: row.get(2)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn add_event(
+        &mut self,
+        kind: &str,
+        person: &str,
+        partner: Option<&str>,
+        date: Option<&str>,
+        place: Option<&str>,
+        source: Option<&str>,
+    ) -> rusqlite::Result<Event> {
+        let kind = kind.trim();
+        if kind.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "Event kind cannot be empty".into(),
+            ));
+        }
+        let person_id = parse_id(person)?;
+        let partner_id = partner.map(parse_id).transpose()?;
+        if partner_id == Some(person_id) {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "An event partner cannot be the same person".into(),
+            ));
+        }
+        let source_id = source.map(|s| parse_prefixed(s, 'S')).transpose()?;
+        self.connection.execute(
+            "INSERT INTO event(kind, person_id, partner_id, date, place, source_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                kind,
+                person_id,
+                partner_id,
+                clean_optional(date),
+                clean_optional(place),
+                source_id
+            ],
+        )?;
+        Ok(Event {
+            id: format!("E{}", self.connection.last_insert_rowid()),
+            kind: kind.to_owned(),
+            person: person.to_owned(),
+            partner: partner_id.map(|id| format!("I{id}")),
+            date: clean_optional(date).map(str::to_owned),
+            place: clean_optional(place).map(str::to_owned),
+            source: source_id.map(|id| format!("S{id}")),
+        })
+    }
+
+    pub fn update_event(
+        &mut self,
+        id: &str,
+        kind: &str,
+        partner: Option<&str>,
+        date: Option<&str>,
+        place: Option<&str>,
+        source: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let db_id = parse_prefixed(id, 'E')?;
+        let kind = kind.trim();
+        if kind.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "Event kind cannot be empty".into(),
+            ));
+        }
+        let partner_id = partner.map(parse_id).transpose()?;
+        let source_id = source.map(|s| parse_prefixed(s, 'S')).transpose()?;
+        let updated = self.connection.execute(
+            "UPDATE event SET kind = ?1, partner_id = ?2, date = ?3, place = ?4, source_id = ?5
+             WHERE id = ?6 AND (?2 IS NULL OR ?2 <> person_id)",
+            params![
+                kind,
+                partner_id,
+                clean_optional(date),
+                clean_optional(place),
+                source_id,
+                db_id
+            ],
+        )?;
+        if updated != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
+    pub fn delete_event(&mut self, id: &str) -> rusqlite::Result<()> {
+        let removed = self.connection.execute(
+            "DELETE FROM event WHERE id = ?1",
+            params![parse_prefixed(id, 'E')?],
+        )?;
+        if removed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
+    pub fn load_events(&self) -> rusqlite::Result<Vec<Event>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT id, kind, person_id, partner_id, date, place, source_id FROM event ORDER BY id",
+        )?;
+        stmt.query_map([], |row| {
+            Ok(Event {
+                id: format!("E{}", row.get::<_, i64>(0)?),
+                kind: row.get(1)?,
+                person: format!("I{}", row.get::<_, i64>(2)?),
+                partner: row.get::<_, Option<i64>>(3)?.map(|id| format!("I{id}")),
+                date: row.get(4)?,
+                place: row.get(5)?,
+                source: row.get::<_, Option<i64>>(6)?.map(|id| format!("S{id}")),
+            })
+        })?
+        .collect()
+    }
 }
 
 fn clean_optional(value: Option<&str>) -> Option<&str> {
@@ -367,10 +584,14 @@ fn clean_optional(value: Option<&str>) -> Option<&str> {
 }
 
 fn parse_id(id: &str) -> rusqlite::Result<i64> {
-    id.strip_prefix('I')
+    parse_prefixed(id, 'I')
+}
+
+fn parse_prefixed(id: &str, prefix: char) -> rusqlite::Result<i64> {
+    id.strip_prefix(prefix)
         .and_then(|number| number.parse::<i64>().ok())
         .filter(|number| *number > 0)
-        .ok_or_else(|| rusqlite::Error::InvalidParameterName(format!("Invalid person ID: {id}")))
+        .ok_or_else(|| rusqlite::Error::InvalidParameterName(format!("Invalid ID: {id}")))
 }
 
 pub fn default_database_path() -> Result<PathBuf, &'static str> {

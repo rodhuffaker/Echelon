@@ -16,6 +16,27 @@ pub struct Person {
     pub death_place: Option<String>,
 }
 
+/// A citation. `detail` holds free-text specifics (page, URL, repository).
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub id: String,
+    pub title: String,
+    pub detail: Option<String>,
+}
+
+/// A dated/placed life event attached to one person, optionally to a second
+/// (`partner`, used for marriages), and optionally citing a `source`.
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub id: String,
+    pub kind: String,
+    pub person: String,
+    pub partner: Option<String>,
+    pub date: Option<String>,
+    pub place: Option<String>,
+    pub source: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct SearchResult<'a> {
     pub person: &'a Person,
