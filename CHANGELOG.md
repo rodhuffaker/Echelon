@@ -3,6 +3,16 @@
 ## Unreleased
 
 ### Added
+- Recent edits view showing all retained actions, timestamps, affected people,
+  before/after details and Applied/Undone status. Undo/redo through a chosen entry
+  runs atomically; schema v6 preserves older undo history during migration.
+- Automatic SQLite backups before editing, periodically during changes, before
+  imports/person deletions, and before upgrades. Retains 10 snapshots per file;
+  Database → Backups can create a snapshot or restore a separate recovered copy.
+- Persistent undo/redo for 50 saved actions per database (schema v5), including
+  atomic imports and deletion recovery, toolbar controls, and keyboard shortcuts.
+- Four recent databases below the current database, with direct opening, folder
+  paths for disambiguation, and history remembered across restarts.
 - Co-parent spouse suggestions with shared-child counts, one-click linking, and
   automatic preselection when exactly one unlinked candidate exists.
 - Spouse linking on profiles with optional marriage date/place, clickable spouse
@@ -16,6 +26,17 @@
   editable in the GUI.
 
 ### Changed
+- Restored cursor resizing on all edges and corners of the themed window.
+- Removed the default Open database browser. Browse beside Recent databases opens
+  it on demand, while Create/Import/Export remain compact actions below recents.
+- Separate highlighted Current database and Recent databases sections. New
+  database names receive .ech automatically and clear after successful creation.
+- Database uses one panel with a fixed action list and an adjacent task area,
+  replacing the landing screen, nested menu and Back navigation.
+- Simplified Database to a summary with Open/Create actions and an Import / Export
+  menu; file browsing appears on demand with one location bar and a Locations menu.
+- Database is now the first main view before Profile and Tree view; file tasks
+  render in the central panel while the People sidebar remains visible.
 - Parent and spouse pickers share a searchable dropdown that stays open while
   typing, supports names/alternate names/IDs, and resets scroll when filtering.
 - Database picker rebuilt as a tabbed window (Open / New / Import GEDCOM /

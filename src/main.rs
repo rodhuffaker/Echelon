@@ -38,37 +38,52 @@ struct EchelonApp {
     notice: String,
     database_path: String,
     settings_path: Option<std::path::PathBuf>,
+    recent_databases: Vec<std::path::PathBuf>,
     theme_path: Option<std::path::PathBuf>,
     theme_name: String,
-    picker_open: bool,
+    view: MainView,
+    history_details: std::collections::HashMap<i64, Vec<String>>,
     picker_dir: std::path::PathBuf,
     picker_new_name: String,
     pending_switch: Option<(std::path::PathBuf, bool)>,
     pending_import: Option<std::path::PathBuf>,
     export_name: String,
-    picker_tab: PickerTab,
-    show_tree: bool,
+    picker_task: Option<PickerTab>,
+    picker_location: String,
+    picker_location_error: Option<String>,
     adding_person: bool,
     search_cache: Option<(String, Vec<(usize, Option<String>)>)>,
     tree_cache: Option<(String, echelon::tree::Layout)>,
     tree_labels: std::collections::HashMap<String, (String, String)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainView {
+    Database,
+    Profile,
+    Tree,
+    RecentEdits,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PickerTab {
     Open,
     New,
     Import,
     Export,
+    Backups,
 }
 
 impl PickerTab {
-    const ALL: [(PickerTab, &'static str); 4] = [
-        (PickerTab::Open, "Open"),
-        (PickerTab::New, "New"),
-        (PickerTab::Import, "Import GEDCOM"),
-        (PickerTab::Export, "Export GEDCOM"),
-    ];
+    fn title(self) -> &'static str {
+        match self {
+            Self::Open => "Open database",
+            Self::New => "Create database",
+            Self::Import => "Import GEDCOM",
+            Self::Export => "Export GEDCOM",
+            Self::Backups => "Backups",
+        }
+    }
 }
 
 impl EchelonApp {
@@ -123,9 +138,11 @@ impl EchelonApp {
             pending_delete: None,
             database_path: path.display().to_string(),
             settings_path: None,
+            recent_databases: Vec::new(),
             theme_path: None,
             theme_name: Palette::default_theme().name.to_string(),
-            picker_open: false,
+            view: MainView::Profile,
+            history_details: std::collections::HashMap::new(),
             picker_dir: path
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
@@ -134,8 +151,9 @@ impl EchelonApp {
             pending_switch: None,
             pending_import: None,
             export_name: "echelon-export.ged".to_owned(),
-            picker_tab: PickerTab::Open,
-            show_tree: false,
+            picker_task: None,
+            picker_location: String::new(),
+            picker_location_error: None,
             adding_person: false,
             search_cache: None,
             tree_cache: None,
@@ -145,6 +163,7 @@ impl EchelonApp {
 
     // Called on every data-changing path, including imports and database switches.
     fn invalidate_views(&mut self) {
+        self.history_details.clear();
         self.spouse_form_for = None;
         self.parent_query.matches = None;
         self.spouse_query.matches = None;
@@ -184,23 +203,24 @@ impl EchelonApp {
             self.notice = "Database unavailable. Nothing was saved.".into();
             return;
         };
-        match store.add_person(&self.new_name, Some(&self.new_place)) {
-            Ok(mut person) => {
-                let mut note = "Saved to disk.";
-                if !self.new_sex.trim().is_empty() {
-                    match store.update_profile(
-                        &person.id,
-                        &self.new_name,
-                        Some(&self.new_sex),
-                        Some(&self.new_place),
-                        None,
-                        None,
-                        None,
-                    ) {
-                        Ok(updated) => person = updated,
-                        Err(_) => note = "Saved, but sex could not be recorded.",
-                    }
-                }
+        let result = store.edit("Add person", |store| {
+            let person = store.add_person(&self.new_name, Some(&self.new_place))?;
+            if self.new_sex.trim().is_empty() {
+                Ok(person)
+            } else {
+                store.update_profile(
+                    &person.id,
+                    &self.new_name,
+                    Some(&self.new_sex),
+                    Some(&self.new_place),
+                    None,
+                    None,
+                    None,
+                )
+            }
+        });
+        match result {
+            Ok(person) => {
                 self.selected_id = Some(person.id.clone());
                 self.new_alias.clear();
                 self.people.push(person);
@@ -208,11 +228,248 @@ impl EchelonApp {
                 self.new_name.clear();
                 self.new_place.clear();
                 self.new_sex.clear();
-                self.notice = note.into();
+                self.notice = "Saved to disk.".into();
             }
             Err(error) => self.notice = format!("Not saved: {error}"),
         }
     }
+    fn replay_history(&mut self, redo: bool) {
+        self.change_history(redo, None);
+    }
+
+    fn change_history(&mut self, redo: bool, through: Option<i64>) {
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        let result = (|| {
+            let label = if let Some(id) = through {
+                let count = if redo {
+                    store.redo_through(id)?
+                } else {
+                    store.undo_through(id)?
+                };
+                Some(format!("{count} edits"))
+            } else if redo {
+                store.redo()?
+            } else {
+                store.undo()?
+            };
+            Ok::<_, rusqlite::Error>((
+                label,
+                store.load_people()?,
+                store.all_links()?,
+                store.load_marriages()?,
+            ))
+        })();
+        match result {
+            Ok((Some(label), people, links, marriages)) => {
+                self.people = people;
+                self.links = links;
+                self.marriages = marriages;
+                if !self
+                    .people
+                    .iter()
+                    .any(|person| Some(&person.id) == self.selected_id.as_ref())
+                {
+                    self.selected_id = self.people.first().map(|person| person.id.clone());
+                }
+                self.editing_id = None;
+                self.selected_parent = None;
+                self.pending_delete = None;
+                self.pending_unlink = None;
+                self.pending_marriage_unlink = None;
+                self.pending_import = None;
+                self.pending_switch = None;
+                self.new_alias.clear();
+                self.invalidate_views();
+                self.notice = format!("{}: {label}.", if redo { "Redone" } else { "Undone" });
+            }
+            Ok(_) => {
+                self.notice = if redo {
+                    "Nothing to redo."
+                } else {
+                    "Nothing to undo."
+                }
+                .into()
+            }
+            Err(error) => {
+                self.notice = format!("{} failed: {error}", if redo { "Redo" } else { "Undo" })
+            }
+        }
+    }
+
+    fn draw_recent_edits(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        let Some(store) = self.store.as_ref() else {
+            ui.label("Open a database to see its recent edits.");
+            return;
+        };
+        let history = store.recent_edits().to_vec();
+        let next_undo = history.iter().find(|entry| entry.applied);
+        let next_redo = history.iter().rev().find(|entry| !entry.applied);
+        let mut request = None;
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Recent edits");
+            let filename = Path::new(&self.database_path)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            ui.label(
+                egui::RichText::new(format!("{filename} · last 50 saved edits · newest first"))
+                    .color(pal.muted),
+            );
+            ui.horizontal(|ui| {
+                for (redo, next) in [(false, next_undo), (true, next_redo)] {
+                    let name = if redo { "Redo" } else { "Undo" };
+                    if ui
+                        .add_enabled(next.is_some(), egui::Button::new(name))
+                        .on_hover_text(
+                            next.map(|entry| entry.summary.as_str())
+                                .unwrap_or("Nothing available"),
+                        )
+                        .clicked()
+                    {
+                        request = Some((redo, None));
+                    }
+                }
+            });
+            ui.small(
+                "Undoing an older edit also undoes newer edits. Redo restores edits in order.",
+            );
+        });
+        ui.add_space(12.0);
+        egui::ScrollArea::vertical()
+            .id_salt("recent_edits_list")
+            .show(ui, |ui| {
+                if history.is_empty() {
+                    ui.label(
+                        "No saved edits yet. Changes you make in this database will appear here.",
+                    );
+                }
+                for entry in &history {
+                    let current = next_undo.is_some_and(|next| next.id == entry.id);
+                    egui::Frame::new()
+                        .fill(if current { pal.accent_tint } else { pal.card })
+                        .corner_radius(8)
+                        .inner_margin(16)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.push_id(entry.id, |ui| {
+                                ui.label(
+                                    egui::RichText::new(&entry.summary)
+                                        .strong()
+                                        .color(if entry.applied { pal.ink } else { pal.muted }),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.small(
+                                        entry.created_at.as_deref().unwrap_or("Time not recorded"),
+                                    );
+                                    ui.small(if entry.applied { "Applied" } else { "Undone" });
+                                    let redo = !entry.applied;
+                                    let count = history
+                                        .iter()
+                                        .filter(|candidate| {
+                                            if redo {
+                                                !candidate.applied && candidate.id <= entry.id
+                                            } else {
+                                                candidate.applied && candidate.id >= entry.id
+                                            }
+                                        })
+                                        .count();
+                                    let verb = if redo { "Redo" } else { "Undo" };
+                                    let label = if count == 1 {
+                                        verb.to_owned()
+                                    } else {
+                                        format!("{verb} {count} edits")
+                                    };
+                                    if ui
+                                        .button(label)
+                                        .on_hover_text(if redo {
+                                            "Restore undone edits through this entry"
+                                        } else {
+                                            "Undo this entry and all newer applied edits"
+                                        })
+                                        .clicked()
+                                    {
+                                        request = Some((
+                                            redo,
+                                            if count == 1 { None } else { Some(entry.id) },
+                                        ));
+                                    }
+                                });
+                                ui.collapsing("Details", |ui| {
+                                    let details =
+                                        self.history_details.entry(entry.id).or_insert_with(|| {
+                                            store.edit_details(entry.id).unwrap_or_else(|error| {
+                                                vec![format!("Cannot load edit details: {error}")]
+                                            })
+                                        });
+                                    if details.is_empty() {
+                                        ui.small("Details were not recorded for this older edit.");
+                                    }
+                                    for detail in details.iter() {
+                                        ui.label(detail);
+                                    }
+                                    if entry.record_count > details.len() && details.len() >= 200 {
+                                        ui.small(format!(
+                                            "Showing the first 200 of {} record changes.",
+                                            entry.record_count
+                                        ));
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+            });
+        if let Some((redo, through)) = request {
+            self.change_history(redo, through);
+        }
+    }
+
+    fn draw_backups(&mut self, ui: &mut egui::Ui) -> Option<std::path::PathBuf> {
+        let Some(store) = self.store.as_mut() else {
+            ui.label("Open a database to see backups.");
+            return None;
+        };
+        ui.label("Automatic copies before editing, every 15 minutes while making changes, and before imports or person deletions. The latest 10 are kept.");
+        if ui.button("Back up now").clicked() {
+            self.notice = match store.backup_now() {
+                Ok(_) => "Backup saved.".into(),
+                Err(error) => format!("Backup failed: {error}"),
+            };
+        }
+        ui.small("Restore copy creates and opens a separate database. Your current file is kept.")
+            .on_hover_text(store.backup_directory().display().to_string());
+        let mut selected_backup = None;
+        match store.backups() {
+            Ok(backups) => {
+                if backups.is_empty() {
+                    ui.label("A backup will be created before your first change.");
+                }
+                for backup in backups {
+                    let filename = backup.file_stem().unwrap_or_default().to_string_lossy();
+                    let stamp = filename
+                        .strip_prefix("echelon-backup-")
+                        .unwrap_or(&filename);
+                    ui.push_id(&backup, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(stamp.get(..19).unwrap_or(stamp).replace('_', " "))
+                                .on_hover_text(backup.display().to_string());
+                            if ui.button("Restore copy").clicked() {
+                                selected_backup = Some(backup.clone());
+                            }
+                        });
+                    });
+                }
+            }
+            Err(error) => {
+                ui.label(format!("Cannot list backups: {error}"));
+            }
+        }
+        selected_backup
+    }
+
     fn link_parent(&mut self, parent_id: &str) {
         self.invalidate_views();
         let Some(child_id) = self.selected_id.as_deref() else {
@@ -427,8 +684,37 @@ impl EchelonApp {
         self.new_place.clear();
         self.new_sex.clear();
         self.new_alias.clear();
+        if create {
+            self.picker_new_name.clear();
+        }
         self.notice = format!("Opened database: {} people.", self.people.len());
+        self.remember_database();
         Ok(())
+    }
+
+    fn remember_database(&mut self) {
+        if self.store.is_none() {
+            return;
+        }
+        let current = Path::new(&self.database_path)
+            .canonicalize()
+            .unwrap_or_else(|_| std::path::PathBuf::from(&self.database_path));
+        self.recent_databases.retain(|path| path != &current);
+        self.recent_databases.insert(0, current.clone());
+        self.recent_databases.truncate(4);
+        if let Some(settings) = &self.settings_path {
+            let result = save_last_database(settings, &current).and_then(|()| {
+                save_recent_databases(
+                    &settings.with_file_name("recent-databases.txt"),
+                    &self.recent_databases,
+                )
+            });
+            if let Err(error) = result {
+                self.notice = format!(
+                    "Database opened, but recent database settings could not be saved: {error}"
+                );
+            }
+        }
     }
 
     /// Read a GEDCOM file and import its people/links into the current database,
@@ -678,7 +964,7 @@ impl EchelonApp {
         let Some(store) = self.store.as_mut() else {
             return;
         };
-        match store.delete_event(&id) {
+        match store.edit("Unlink spouse", |store| store.delete_event(&id)) {
             Ok(()) => {
                 self.marriages.retain(|marriage| marriage.id != id);
                 self.spouse_form_for = None;
@@ -880,7 +1166,7 @@ impl EchelonApp {
                 ui.heading("Family relationships");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Expand tree ↗").clicked() {
-                        self.show_tree = true;
+                        self.set_view(MainView::Tree);
                     }
                 });
             });
@@ -1015,172 +1301,346 @@ impl EchelonApp {
         }
     }
 
-    fn draw_database_picker(&mut self, root: &mut egui::Ui) {
+    fn set_view(&mut self, view: MainView) {
+        if self.view == MainView::Database && view != MainView::Database {
+            self.pending_switch = None;
+            self.pending_import = None;
+            self.picker_task = None;
+        }
+        self.view = view;
+    }
+
+    fn set_database_task(&mut self, task: Option<PickerTab>) {
+        self.picker_task = task;
+        self.pending_switch = None;
+        self.pending_import = None;
+        self.picker_location = self.picker_dir.display().to_string();
+        self.picker_location_error = None;
+    }
+
+    fn draw_database_picker(&mut self, ui: &mut egui::Ui) {
         let mut confirmed = false;
         let mut import_confirmed = false;
         let mut export_requested = false;
+        let mut recent_requested = None;
+        let mut restore_requested = None;
         let pal = Palette::by_name(&self.theme_name);
-        egui::CentralPanel::default().show_inside(root, |ui| {
-                ui.spacing_mut().item_spacing.y = 10.0;
-                ui.horizontal(|ui| {
-                    ui.heading("Choose an Echelon database");
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if ui.button("Back").clicked() {
-                                self.picker_open = false;
-                            }
-                        },
-                    );
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    for (tab, label) in PickerTab::ALL {
-                        if ui.selectable_label(self.picker_tab == tab, label).clicked() {
-                            self.picker_tab = tab;
-                        }
-                    }
-                });
-                ui.separator();
-
-                if let Some(path) = self.pending_import.clone() {
-                    ui.strong("Import this GEDCOM into the current database:");
+        egui::ScrollArea::vertical()
+            .id_salt("database_contents")
+            .show(ui, |ui| {
+                card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 12.0;
                     ui.label(
-                        egui::RichText::new(path.display().to_string())
-                            .monospace()
+                        egui::RichText::new("Current database")
+                            .small()
                             .color(pal.muted),
                     );
+                    egui::Frame::new()
+                        .fill(pal.accent_tint)
+                        .stroke(egui::Stroke::new(1.0, pal.accent_deep))
+                        .corner_radius(8)
+                        .inner_margin(14)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let filename = Path::new(&self.database_path)
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| self.database_path.clone());
+                                ui.label(
+                                    egui::RichText::new(filename)
+                                        .size(22.0)
+                                        .strong()
+                                        .color(pal.accent_deep),
+                                )
+                                .on_hover_text(&self.database_path);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "·  {} {}",
+                                        self.people.len(),
+                                        if self.people.len() == 1 {
+                                            "person"
+                                        } else {
+                                            "people"
+                                        }
+                                    ))
+                                    .color(pal.muted),
+                                );
+                            });
+                        });
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Confirm import").clicked() {
-                            import_confirmed = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.pending_import = None;
-                        }
-                    });
-                    ui.separator();
-                }
-                if let Some((path, create)) = self.pending_switch.clone() {
-                    ui.strong(if create {
-                        "Create and switch to:"
-                    } else {
-                        "Open this database:"
-                    });
-                    ui.label(
-                        egui::RichText::new(path.display().to_string())
-                            .monospace()
-                            .color(pal.muted),
-                    );
-                    ui.label(
-                        egui::RichText::new("Unsaved text in the current form will be discarded.")
-                            .color(pal.muted),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.button("Confirm").clicked() {
-                            confirmed = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.pending_switch = None;
-                        }
-                    });
-                    ui.separator();
-                }
-
-                match self.picker_tab {
-                    PickerTab::Open => {
                         ui.label(
-                            egui::RichText::new("Pick a database to open, or a folder to browse.")
+                            egui::RichText::new("Recent databases")
+                                .small()
                                 .color(pal.muted),
                         );
-                        if let Some(path) = file_browser(
-                            ui,
-                            pal,
-                            &mut self.picker_dir,
-                            |p| {
-                                p.extension().is_some_and(|x| {
-                                    x == "ech" || x == "db" || x == "sqlite"
-                                })
-                            },
-                            "No databases or folders here.",
-                        ) {
-                            self.pending_switch = Some((path, false));
+                        if ui.small_button("Browse…").clicked() {
+                            self.set_database_task(Some(PickerTab::Open));
                         }
-                    }
-                    PickerTab::New => {
-                        ui.label(
-                            egui::RichText::new("Browse to a folder, then name the new database.")
-                                .color(pal.muted),
-                        );
-                        file_browser(ui, pal, &mut self.picker_dir, |_| false, "No subfolders here.");
+                    });
+                    let current = Path::new(&self.database_path)
+                        .canonicalize()
+                        .unwrap_or_else(|_| std::path::PathBuf::from(&self.database_path));
+                    let mut has_recents = false;
+                    for path in self
+                        .recent_databases
+                        .iter()
+                        .filter(|path| **path != current)
+                    {
+                        has_recents = true;
+                        let filename = path.file_name().unwrap_or_default().to_string_lossy();
+                        let folder = path
+                            .parent()
+                            .unwrap_or_else(|| Path::new(""))
+                            .display()
+                            .to_string();
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.picker_new_name)
-                                    .hint_text("family.ech")
-                                    .desired_width(260.0),
-                            );
-                            if ui.button("Create").clicked() {
-                                let name = Path::new(&self.picker_new_name);
-                                if name.components().count() == 1
-                                    && name.file_name().is_some()
-                                    && name.extension().is_some_and(|ext| ext == "ech")
-                                {
-                                    self.pending_switch =
-                                        Some((self.picker_dir.join(name), true));
-                                } else {
-                                    self.notice =
-                                        "Use a filename ending in .ech (no folder separators)."
-                                            .into();
-                                }
+                            if ui
+                                .add(egui::Button::new(filename.as_ref()).frame(false))
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
+                                recent_requested = Some(path.clone());
                             }
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(folder).small().color(pal.muted),
+                                )
+                                .truncate(),
+                            );
                         });
                     }
-                    PickerTab::Import => {
-                        ui.label(egui::RichText::new(
-                            "Add people from a GEDCOM file into the CURRENT database. Nothing existing is deleted.",
-                        ).color(pal.muted));
-                        if let Some(path) = file_browser(
-                            ui,
-                            pal,
-                            &mut self.picker_dir,
-                            |p| {
-                                p.extension().is_some_and(|x| {
-                                    let x = x.to_ascii_lowercase();
-                                    x == "ged" || x == "gedcom"
-                                })
-                            },
-                            "No GEDCOM files or folders here.",
-                        ) {
-                            self.pending_import = Some(path);
-                        }
+                    if !has_recents {
+                        ui.label(
+                            egui::RichText::new("Other databases you open will appear here.")
+                                .small()
+                                .color(pal.muted),
+                        );
                     }
-                    PickerTab::Export => {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        for task in [
+                            PickerTab::New,
+                            PickerTab::Import,
+                            PickerTab::Export,
+                            PickerTab::Backups,
+                        ] {
+                            if ui
+                                .selectable_label(self.picker_task == Some(task), task.title())
+                                .clicked()
+                            {
+                                self.set_database_task(Some(task));
+                            }
+                        }
+                    });
+                    let Some(task) = self.picker_task else {
+                        return;
+                    };
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.heading(task.title());
+                        if ui.small_button("Close").clicked() {
+                            self.set_database_task(None);
+                        }
+                    });
+                    if self.picker_task.is_none() {
+                        return;
+                    }
+                    ui.add_space(4.0);
+                    if let Some(path) = self.pending_import.clone() {
+                        ui.strong("Import this GEDCOM into the current database:");
+                        ui.label(
+                            egui::RichText::new(path.display().to_string())
+                                .monospace()
+                                .color(pal.muted),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Confirm import").clicked() {
+                                import_confirmed = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.pending_import = None;
+                            }
+                        });
+                        return;
+                    }
+                    if let Some((path, create)) = self.pending_switch.clone() {
+                        ui.strong(if create {
+                            "Create and switch to:"
+                        } else {
+                            "Open this database:"
+                        });
+                        ui.label(
+                            egui::RichText::new(path.display().to_string())
+                                .monospace()
+                                .color(pal.muted),
+                        );
                         ui.label(
                             egui::RichText::new(
-                                "Browse to a folder, then name the GEDCOM file to write.",
+                                "Unsaved text in the current form will be discarded.",
                             )
                             .color(pal.muted),
                         );
-                        file_browser(ui, pal, &mut self.picker_dir, |_| false, "No subfolders here.");
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.export_name)
-                                    .hint_text("echelon-export.ged")
-                                    .desired_width(260.0),
-                            );
-                            if ui.button("Export").clicked() {
-                                export_requested = true;
+                            if ui.button("Confirm").clicked() {
+                                confirmed = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.pending_switch = None;
                             }
                         });
+                        return;
                     }
-                }
+
+                    match task {
+                        PickerTab::Backups => {
+                            restore_requested = self.draw_backups(ui);
+                        }
+
+                        PickerTab::Open => {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Pick a database to open, or a folder to browse.",
+                                )
+                                .color(pal.muted),
+                            );
+                            if let Some(path) = file_browser(
+                                ui,
+                                pal,
+                                &mut self.picker_dir,
+                                &mut self.picker_location,
+                                &mut self.picker_location_error,
+                                |p| {
+                                    p.extension()
+                                        .is_some_and(|x| x == "ech" || x == "db" || x == "sqlite")
+                                },
+                                "No databases or folders here.",
+                            ) {
+                                self.pending_switch = Some((path, false));
+                            }
+                        }
+                        PickerTab::New => {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Browse to a folder, then name the new database.",
+                                )
+                                .color(pal.muted),
+                            );
+                            file_browser(
+                                ui,
+                                pal,
+                                &mut self.picker_dir,
+                                &mut self.picker_location,
+                                &mut self.picker_location_error,
+                                |_| false,
+                                "No subfolders here.",
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.picker_new_name)
+                                        .hint_text("family.ech")
+                                        .desired_width(260.0),
+                                );
+                                if ui.button("Create").clicked() {
+                                    match new_database_filename(&self.picker_new_name) {
+                                        Ok(name) => {
+                                            self.picker_new_name =
+                                                name.to_string_lossy().into_owned();
+                                            self.pending_switch =
+                                                Some((self.picker_dir.join(name), true));
+                                        }
+                                        Err(error) => self.notice = error.into(),
+                                    }
+                                }
+                            });
+                        }
+                        PickerTab::Import => {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Add people from a GEDCOM file to this database.",
+                                )
+                                .color(pal.muted),
+                            );
+                            if let Some(path) = file_browser(
+                                ui,
+                                pal,
+                                &mut self.picker_dir,
+                                &mut self.picker_location,
+                                &mut self.picker_location_error,
+                                |p| {
+                                    p.extension().is_some_and(|x| {
+                                        let x = x.to_ascii_lowercase();
+                                        x == "ged" || x == "gedcom"
+                                    })
+                                },
+                                "No GEDCOM files or folders here.",
+                            ) {
+                                self.pending_import = Some(path);
+                            }
+                        }
+                        PickerTab::Export => {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Browse to a folder, then name the GEDCOM file to write.",
+                                )
+                                .color(pal.muted),
+                            );
+                            file_browser(
+                                ui,
+                                pal,
+                                &mut self.picker_dir,
+                                &mut self.picker_location,
+                                &mut self.picker_location_error,
+                                |_| false,
+                                "No subfolders here.",
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.export_name)
+                                        .hint_text("echelon-export.ged")
+                                        .desired_width(260.0),
+                                );
+                                if ui.button("Export").clicked() {
+                                    export_requested = true;
+                                }
+                            });
+                        }
+                    }
+                });
             });
-        if !self.picker_open {
-            self.pending_switch = None;
-            self.pending_import = None;
+        if let Some(backup) = restore_requested {
+            let result = self
+                .store
+                .as_ref()
+                .ok_or_else(|| "No database open".to_owned())
+                .and_then(|store| {
+                    store
+                        .restore_copy(&backup)
+                        .map_err(|error| error.to_string())
+                });
+            match result {
+                Ok(path) => match self.switch_database(&path, false) {
+                    Ok(()) => {
+                        self.set_database_task(None);
+                        self.notice =
+                            "Opened a restored copy. The original database is unchanged.".into();
+                    }
+                    Err(error) => self.notice = error,
+                },
+                Err(error) => self.notice = format!("Restore failed: {error}"),
+            }
+        }
+        if let Some(path) = recent_requested {
+            match self.switch_database(&path, false) {
+                Ok(()) => self.set_database_task(None),
+                Err(error) => self.notice = error,
+            }
         }
         if import_confirmed && let Some(path) = self.pending_import.take() {
             match self.import_gedcom_file(&path) {
-                Ok(()) => self.picker_open = false,
+                Ok(()) => self.set_database_task(None),
                 Err(error) => self.notice = error,
             }
         }
@@ -1199,7 +1659,7 @@ impl EchelonApp {
                 };
                 let target = self.picker_dir.join(name);
                 match self.export_gedcom_file(&target) {
-                    Ok(()) => self.picker_open = false,
+                    Ok(()) => self.set_database_task(None),
                     Err(error) => self.notice = error,
                 }
             }
@@ -1208,17 +1668,7 @@ impl EchelonApp {
             if let Some((path, create)) = self.pending_switch.clone() {
                 match self.switch_database(&path, create) {
                     Ok(()) => {
-                        if let Some(settings) = &self.settings_path {
-                            if let Err(error) =
-                                save_last_database(settings, Path::new(&self.database_path))
-                            {
-                                self.notice = format!(
-                                    "Database opened, but choice won't persist after restart: {error}"
-                                );
-                            }
-                        }
-                        self.pending_switch = None;
-                        self.picker_open = false;
+                        self.set_database_task(None);
                     }
                     Err(error) => self.notice = error,
                 }
@@ -1227,108 +1677,204 @@ impl EchelonApp {
     }
 }
 
-/// Themed in-app file browser: a quick-access shelf (Home/Desktop/Downloads/
-/// Documents) plus a clickable breadcrumb and a folder-first list. Navigates
-/// `dir` in place; returns a file the user picked (`accept` filters files).
+/// Native decorations are disabled for the themed title bar, so provide
+/// narrow resize handles on their own foreground layers around the window.
+fn window_resize_handles(ctx: &egui::Context, rect: egui::Rect) {
+    if ctx.input(|input| {
+        input.viewport().maximized.unwrap_or(false) || input.viewport().fullscreen.unwrap_or(false)
+    }) {
+        return;
+    }
+    use egui::{CursorIcon as C, ResizeDirection as D};
+    let edge = 6.0;
+    let corner = 14.0;
+    let r = |x1, y1, x2, y2| egui::Rect::from_min_max(egui::pos2(x1, y1), egui::pos2(x2, y2));
+    let (l, t, right, b) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    for (index, (region, direction, cursor)) in [
+        (
+            r(l, t, l + corner, t + corner),
+            D::NorthWest,
+            C::ResizeNorthWest,
+        ),
+        (
+            r(right - corner, t, right, t + corner),
+            D::NorthEast,
+            C::ResizeNorthEast,
+        ),
+        (
+            r(l, b - corner, l + corner, b),
+            D::SouthWest,
+            C::ResizeSouthWest,
+        ),
+        (
+            r(right - corner, b - corner, right, b),
+            D::SouthEast,
+            C::ResizeSouthEast,
+        ),
+        (
+            r(l + corner, t, right - corner, t + edge),
+            D::North,
+            C::ResizeNorth,
+        ),
+        (
+            r(l + corner, b - edge, right - corner, b),
+            D::South,
+            C::ResizeSouth,
+        ),
+        (
+            r(l, t + corner, l + edge, b - corner),
+            D::West,
+            C::ResizeWest,
+        ),
+        (
+            r(right - edge, t + corner, right, b - corner),
+            D::East,
+            C::ResizeEast,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        egui::Area::new(egui::Id::new(("window_resize", index)))
+            .order(egui::Order::Foreground)
+            .default_size(region.size())
+            .sense(egui::Sense::hover())
+            .fixed_pos(region.min)
+            .movable(false)
+            .constrain(false)
+            .show(ctx, |ui| {
+                let response = ui
+                    .allocate_exact_size(region.size(), egui::Sense::drag())
+                    .1
+                    .on_hover_cursor(cursor);
+                if response.is_pointer_button_down_on()
+                    && ui.input(|input| input.pointer.primary_pressed())
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+                }
+            });
+    }
+}
+
+/// One location bar and a folder-first file list, shown only for an active task.
 fn file_browser(
     ui: &mut egui::Ui,
     pal: Palette,
     dir: &mut std::path::PathBuf,
+    location: &mut String,
+    location_error: &mut Option<String>,
     accept: impl Fn(&Path) -> bool,
     empty_msg: &str,
 ) -> Option<std::path::PathBuf> {
-    let mut picked = None;
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(130.0);
-            // shortcut: hardcoded English XDG dir names; upgrade to
-            // xdg-user-dirs parsing if localized folder names are needed.
+    let mut navigate = None;
+    ui.horizontal(|ui| {
+        ui.menu_button("Locations", |ui| {
             if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
                 for (label, path) in [
                     ("Home", home.clone()),
-                    ("Desktop", home.join("Desktop")),
-                    ("Downloads", home.join("Downloads")),
                     ("Documents", home.join("Documents")),
+                    ("Downloads", home.join("Downloads")),
+                    ("Desktop", home.join("Desktop")),
                 ] {
-                    if path.is_dir() && ui.selectable_label(*dir == path, label).clicked() {
-                        *dir = path;
+                    if path.is_dir() && ui.button(label).clicked() {
+                        navigate = Some(path);
+                        ui.close();
                     }
                 }
             }
         });
-        ui.separator();
-        ui.vertical(|ui| {
-            ui.horizontal_wrapped(|ui| {
-                let mut acc = std::path::PathBuf::new();
-                let crumbs: Vec<(String, std::path::PathBuf)> = dir
-                    .components()
-                    .map(|comp| {
-                        acc.push(comp);
-                        let label = match comp {
-                            std::path::Component::RootDir => "/".to_string(),
-                            other => other.as_os_str().to_string_lossy().into_owned(),
-                        };
-                        (label, acc.clone())
-                    })
-                    .collect();
-                for (i, (label, target)) in crumbs.iter().enumerate() {
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new(label).color(pal.accent_deep))
-                                .frame(false),
-                        )
-                        .clicked()
-                    {
-                        *dir = target.clone();
-                    }
-                    if i + 1 < crumbs.len() {
-                        ui.label(egui::RichText::new("/").color(pal.muted));
-                    }
-                }
-            });
-            card_frame(pal).show(ui, |ui| {
-                let height = ui.available_height().max(160.0);
-                egui::ScrollArea::vertical()
-                    .max_height(height)
-                    .show(ui, |ui| match std::fs::read_dir(&*dir) {
-                        Ok(entries) => {
-                            let mut items: Vec<_> = entries
-                                .filter_map(Result::ok)
-                                .filter(|e| e.path().is_dir() || accept(&e.path()))
-                                .take(500)
-                                .collect();
-                            items.sort_by_key(|e| (!e.path().is_dir(), e.file_name()));
-                            if items.is_empty() {
-                                ui.label(egui::RichText::new(empty_msg).italics().color(pal.muted));
-                            }
-                            for entry in items {
-                                let path = entry.path();
-                                let name = entry.file_name().to_string_lossy().into_owned();
-                                let is_dir = path.is_dir();
-                                let text = if is_dir {
-                                    egui::RichText::new(format!("{name}/")).color(pal.muted)
-                                } else {
-                                    egui::RichText::new(name).color(pal.ink)
-                                };
-                                if ui.selectable_label(false, text).clicked() {
-                                    if is_dir {
-                                        *dir = path;
-                                    } else {
-                                        picked = Some(path);
-                                    }
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            ui.colored_label(
-                                pal.accent_deep,
-                                format!("Cannot read folder: {error}"),
-                            );
-                        }
-                    });
-            });
-        });
+        if ui
+            .add_enabled(dir.parent().is_some(), egui::Button::new("Up"))
+            .clicked()
+        {
+            navigate = dir.parent().map(Path::to_path_buf);
+        }
+        let input = ui
+            .add(egui::TextEdit::singleline(location).desired_width(ui.available_width()))
+            .on_hover_text("Enter a folder path and press Enter");
+        if input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            let path = std::path::PathBuf::from(location.trim());
+            if path.is_dir() {
+                navigate = Some(path);
+            } else {
+                *location_error = Some("Folder not found. Enter a valid folder path.".into());
+            }
+        }
+        if input.changed() {
+            *location_error = None;
+        }
     });
+    if let Some(path) = navigate.take() {
+        *dir = path;
+        *location = dir.display().to_string();
+        *location_error = None;
+    }
+    if let Some(error) = location_error {
+        ui.label(egui::RichText::new(error.as_str()).color(pal.accent_deep));
+    }
+    let mut picked = None;
+    let height = (ui.available_height() - 100.0).clamp(160.0, 360.0);
+    match std::fs::read_dir(&*dir) {
+        Ok(entries) => {
+            let mut items: Vec<_> = entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let folder = entry.file_type().ok()?.is_dir() || entry.path().is_dir();
+                    (folder || accept(&entry.path())).then(|| {
+                        (
+                            folder,
+                            entry.path(),
+                            entry.file_name().to_string_lossy().into_owned(),
+                        )
+                    })
+                })
+                .collect();
+            items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+            if items.is_empty() {
+                ui.label(egui::RichText::new(empty_msg).color(pal.muted));
+            }
+            egui::ScrollArea::vertical()
+                .id_salt(("database_file_list", &*dir))
+                .max_height(height)
+                .show_rows(ui, 30.0, items.len(), |ui, visible| {
+                    ui.set_min_width(ui.available_width());
+                    for index in visible {
+                        let (folder, path, name) = &items[index];
+                        let text = if *folder {
+                            format!("{name}/")
+                        } else {
+                            name.clone()
+                        };
+                        if ui
+                            .push_id(path, |ui| {
+                                ui.add_sized(
+                                    [ui.available_width(), 30.0],
+                                    egui::Button::selectable(false, text)
+                                        .right_text("")
+                                        .wrap_mode(egui::TextWrapMode::Truncate),
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            if *folder {
+                                navigate = Some(path.clone());
+                            } else {
+                                picked = Some(path.clone());
+                            }
+                        }
+                    }
+                });
+        }
+        Err(error) => {
+            ui.label(format!("Cannot read folder: {error}"));
+        }
+    }
+    if let Some(path) = navigate {
+        *dir = path;
+        *location = dir.display().to_string();
+        *location_error = None;
+    }
     picked
 }
 
@@ -1338,6 +1884,31 @@ impl eframe::App for EchelonApp {
     }
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw_app(root);
+    }
+}
+
+impl EchelonApp {
+    fn draw_app(&mut self, root: &mut egui::Ui) {
+        if !root.ctx().egui_wants_keyboard_input() {
+            let request = root.input_mut(|input| {
+                if input.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::Z,
+                ) || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+                {
+                    Some(true)
+                } else if input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
+                    Some(false)
+                } else {
+                    None
+                }
+            });
+            if let Some(redo) = request {
+                self.replay_history(redo);
+            }
+        }
+        window_resize_handles(root.ctx(), root.max_rect());
         let pal = Palette::by_name(&self.theme_name);
         // Panel margins and rounded corners expose the root canvas.
         root.painter()
@@ -1388,19 +1959,7 @@ impl eframe::App for EchelonApp {
                     }
                 });
             });
-        if self.picker_open {
-            self.draw_database_picker(root);
-            return;
-        }
         let mut theme_changed = false;
-        let db_label = Path::new(&self.database_path)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.database_path.clone());
-        let db_dir = Path::new(&self.database_path)
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
         egui::Panel::top("header")
             .frame(
                 egui::Frame::new()
@@ -1415,17 +1974,16 @@ impl eframe::App for EchelonApp {
                             .color(pal.accent_deep),
                     );
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new("/ Family Tree / Person").color(pal.muted));
+                    ui.label(
+                        egui::RichText::new(match self.view {
+                            MainView::Database => "/ Family Tree / Database",
+                            MainView::Profile => "/ Family Tree / Person",
+                            MainView::Tree => "/ Family Tree / Tree view",
+                            MainView::RecentEdits => "/ Family Tree / Recent edits",
+                        })
+                        .color(pal.muted),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(format!("Database: {db_label}"))
-                            .on_hover_text(&self.database_path)
-                            .clicked()
-                        {
-                            self.picker_open = true;
-                            self.picker_dir = db_dir.clone();
-                        }
-                        ui.separator();
                         egui::ComboBox::from_id_salt("theme_picker")
                             .selected_text(self.theme_name.clone())
                             .show_ui(ui, |ui| {
@@ -1476,7 +2034,7 @@ impl eframe::App for EchelonApp {
                             .clicked()
                         {
                             self.adding_person = !self.adding_person;
-                            self.show_tree = false;
+                            self.set_view(MainView::Profile);
                         }
                     });
                 });
@@ -1574,12 +2132,17 @@ impl eframe::App for EchelonApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(pal.parchment).inner_margin(egui::Margin::symmetric(14, 10)))
             .show_inside(root, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.show_tree, false, "Profile");
-                ui.selectable_value(&mut self.show_tree, true, "Tree view");
+            ui.horizontal_wrapped(|ui| {
+                for (view, label) in [(MainView::Database, "Database"), (MainView::Profile, "Profile"), (MainView::Tree, "Tree view"), (MainView::RecentEdits, "Recent edits")] {
+                    if ui.selectable_label(self.view == view, label).clicked() { self.set_view(view); }
+                }
             });
             ui.separator();
-            if self.show_tree {
+            if self.view == MainView::Database {
+                self.draw_database_picker(ui);
+            } else if self.view == MainView::RecentEdits {
+                self.draw_recent_edits(ui, pal);
+            } else if self.view == MainView::Tree {
                 self.draw_tree_view(ui, pal);
             } else {
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1695,7 +2258,7 @@ impl eframe::App for EchelonApp {
                         ui.colored_label(
                             pal.accent_deep,
                             format!(
-                                "Delete {} and all their family links? This cannot be undone.",
+                                "Delete {} and all their family links? You can restore this with Undo.",
                                 person.name
                             ),
                         );
@@ -1964,6 +2527,65 @@ fn truncate(text: &str, max: usize) -> String {
         let kept: String = text.chars().take(max.saturating_sub(1)).collect();
         format!("{kept}…")
     }
+}
+
+fn new_database_filename(input: &str) -> Result<std::path::PathBuf, &'static str> {
+    let input = input.trim();
+    let path = Path::new(input);
+    if input.is_empty()
+        || input.contains(['/', '\\'])
+        || path.components().count() != 1
+        || path.file_name().is_none()
+    {
+        return Err("Enter a database name without folder separators.");
+    }
+    match path.extension() {
+        None => Ok(path.with_extension("ech")),
+        Some(extension) if extension.is_empty() || extension.eq_ignore_ascii_case("ech") => {
+            Ok(path.with_extension("ech"))
+        }
+        _ => Err("Use the .ech extension, or leave it off to add it automatically."),
+    }
+}
+
+fn save_recent_databases(path: &Path, databases: &[std::path::PathBuf]) -> std::io::Result<()> {
+    let mut lines = Vec::new();
+    for database in databases.iter().take(4) {
+        let value = database.to_str().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Database path is not UTF-8",
+            )
+        })?;
+        if value.contains(['\n', '\r']) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Database path contains a newline",
+            ));
+        }
+        lines.push(value);
+    }
+    std::fs::write(path, lines.join("\n"))
+}
+
+fn load_recent_databases(path: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut databases = Vec::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let path = std::path::PathBuf::from(line);
+        let path = path.canonicalize().unwrap_or(path);
+        if !databases.contains(&path) {
+            databases.push(path);
+        }
+        if databases.len() == 4 {
+            break;
+        }
+    }
+    Ok(databases)
 }
 
 fn save_last_database(settings: &Path, database: &Path) -> std::io::Result<()> {
@@ -2422,6 +3044,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_decorations(false)
+            .with_resizable(true)
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([720.0, 480.0]),
         // Use the wgpu (Vulkan) backend: the glow/OpenGL path renders a black,
@@ -2446,6 +3069,9 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             apply_theme(&cc.egui_ctx, Palette::by_name(&theme_name));
             let mut app = EchelonApp::open(&path);
+            app.recent_databases =
+                load_recent_databases(&settings.with_file_name("recent-databases.txt"))
+                    .unwrap_or_default();
             app.settings_path = Some(settings.clone());
             app.theme_path = Some(theme_file.clone());
             app.theme_name = theme_name.clone();
@@ -2461,6 +3087,7 @@ fn main() -> eframe::Result {
                 }
                 _ => {}
             }
+            app.remember_database();
             Ok(Box::new(app))
         }),
     )
@@ -2469,6 +3096,555 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_edits_screen_lists_details_and_undoes_redoes_selected_ranges() {
+        fn labels(shape: &egui::epaint::Shape, output: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => output.push((
+                    text.galley.text().into(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        labels(shape, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn frame(
+            ctx: &egui::Context,
+            app: &mut EchelonApp,
+            events: Vec<egui::Event>,
+        ) -> Vec<(String, egui::Pos2)> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_app(ui),
+            );
+            let mut text = Vec::new();
+            for shape in &output.shapes {
+                labels(&shape.shape, &mut text);
+            }
+            text
+        }
+        fn click(ctx: &egui::Context, app: &mut EchelonApp, position: egui::Pos2) {
+            for pressed in [true, false] {
+                frame(
+                    ctx,
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(position),
+                        egui::Event::PointerButton {
+                            pos: position,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("recent.ech"));
+        app.new_name = "Alex".into();
+        app.save_person();
+        app.begin_edit();
+        app.edit_name = "Alex Updated".into();
+        app.save_edit();
+        let ctx = egui::Context::default();
+        let text = frame(&ctx, &mut app, vec![]);
+        click(
+            &ctx,
+            &mut app,
+            text.iter()
+                .find(|(label, _)| label == "Recent edits")
+                .unwrap()
+                .1,
+        );
+        assert_eq!(app.view, MainView::RecentEdits);
+        let text = frame(&ctx, &mut app, vec![]);
+        assert!(
+            text.iter()
+                .any(|(label, _)| label.contains("Edited person: Alex Updated"))
+        );
+        assert!(text.iter().any(|(label, _)| label == "Applied"));
+        click(
+            &ctx,
+            &mut app,
+            text.iter().find(|(label, _)| label == "Details").unwrap().1,
+        );
+        let text = frame(&ctx, &mut app, vec![]);
+        assert!(
+            text.iter()
+                .any(|(label, _)| label.contains("Name: Alex → Alex Updated"))
+        );
+        click(
+            &ctx,
+            &mut app,
+            text.iter()
+                .find(|(label, _)| label == "Undo 2 edits")
+                .unwrap()
+                .1,
+        );
+        assert!(app.people.is_empty());
+        assert_eq!(app.view, MainView::RecentEdits);
+        let text = frame(&ctx, &mut app, vec![]);
+        assert!(text.iter().any(|(label, _)| label == "Undone"));
+        click(
+            &ctx,
+            &mut app,
+            text.iter()
+                .find(|(label, _)| label == "Redo 2 edits")
+                .unwrap()
+                .1,
+        );
+        assert_eq!(app.people[0].name, "Alex Updated");
+    }
+
+    #[test]
+    fn gui_undo_redo_group_person_creation_and_refresh_cached_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.ech");
+        let mut app = EchelonApp::open(&path);
+        app.new_name = "Ada".into();
+        app.new_sex = "Female".into();
+        app.save_person();
+        app.query = "Ada".into();
+        app.refresh_search();
+        app.replay_history(false);
+        assert!(app.people.is_empty());
+        assert!(app.search_cache.is_none());
+        assert!(app.store.as_ref().unwrap().undo_label().is_none());
+        assert!(EchelonApp::open(&path).people.is_empty());
+        let mut reopened = EchelonApp::open(&path);
+        reopened.replay_history(true);
+        assert_eq!(reopened.people[0].name, "Ada");
+        assert_eq!(reopened.people[0].sex.as_deref(), Some("Female"));
+        reopened.new_name = "Blair".into();
+        reopened.save_person();
+        let spouse = reopened.people[0].id.clone();
+        let person = reopened.selected_id.clone().unwrap();
+        reopened.link_spouse(&person, &spouse);
+        reopened.replay_history(false);
+        assert!(reopened.marriages.is_empty());
+        reopened.replay_history(true);
+        assert_eq!(reopened.marriages.len(), 1);
+    }
+
+    #[test]
+    fn undo_shortcuts_replay_saved_changes_but_leave_focused_text_edits_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("shortcuts.ech"));
+        app.new_name = "Ada".into();
+        app.save_person();
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<egui::Event>, app: &mut EchelonApp| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_app(ui),
+            )
+        };
+        let event = |modifiers| egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let _ = frame(vec![], &mut app);
+        let _ = frame(vec![event(egui::Modifiers::COMMAND)], &mut app);
+        assert!(app.people.is_empty());
+        let _ = frame(
+            vec![event(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)],
+            &mut app,
+        );
+        assert_eq!(app.people.len(), 1);
+        let text_id = egui::Id::new("focused_text_test");
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut app.new_name).id(text_id))
+                .request_focus();
+        });
+        let _ = frame(vec![event(egui::Modifiers::COMMAND)], &mut app);
+        assert_eq!(
+            app.people.len(),
+            1,
+            "text focus must prevent database-level undo"
+        );
+    }
+
+    #[test]
+    fn window_edges_and_corners_request_native_resize_and_show_cursors() {
+        use egui::{CursorIcon as C, ResizeDirection as D};
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        for (x, y, direction, cursor) in [
+            (2.0, 2.0, D::NorthWest, C::ResizeNorthWest),
+            (798.0, 2.0, D::NorthEast, C::ResizeNorthEast),
+            (2.0, 598.0, D::SouthWest, C::ResizeSouthWest),
+            (798.0, 598.0, D::SouthEast, C::ResizeSouthEast),
+            (400.0, 2.0, D::North, C::ResizeNorth),
+            (400.0, 598.0, D::South, C::ResizeSouth),
+            (2.0, 300.0, D::West, C::ResizeWest),
+            (798.0, 300.0, D::East, C::ResizeEast),
+        ] {
+            let ctx = egui::Context::default();
+            let pos = egui::pos2(x, y);
+            let frame = |events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(rect),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| window_resize_handles(ui.ctx(), rect),
+                )
+            };
+            let _ = frame(vec![]);
+            let _ = frame(vec![egui::Event::PointerMoved(pos)]);
+            let hovered = frame(vec![]);
+            assert_eq!(hovered.platform_output.cursor_icon, cursor, "{direction:?}");
+            let output = frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }]);
+            assert!(
+                output.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .contains(&egui::ViewportCommand::BeginResize(direction)),
+                "{direction:?}"
+            );
+        }
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .maximized = Some(true);
+        input.events = vec![
+            egui::Event::PointerMoved(egui::pos2(2.0, 2.0)),
+            egui::Event::PointerButton {
+                pos: egui::pos2(2.0, 2.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+        ];
+        let output = ctx.run_ui(input, |ui| window_resize_handles(ui.ctx(), rect));
+        assert!(
+            !output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::BeginResize(_)))
+        );
+    }
+
+    #[test]
+    fn database_creation_adds_extension_without_overwriting_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("current.ech"));
+        for (input, expected) in [
+            ("family", "family.ech"),
+            (" family tree ", "family tree.ech"),
+            ("family.ech", "family.ech"),
+            ("family.ECH", "family.ech"),
+            ("family.", "family.ech"),
+        ] {
+            assert_eq!(new_database_filename(input).unwrap(), Path::new(expected));
+        }
+        for input in [
+            "",
+            " ",
+            ".",
+            "..",
+            "../family",
+            "folder/family",
+            "folder\\family",
+            "family.db",
+        ] {
+            assert!(new_database_filename(input).is_err(), "{input:?}");
+        }
+        let path = dir
+            .path()
+            .join(new_database_filename("new family").unwrap());
+        app.picker_new_name = "new family".into();
+        app.switch_database(&path, true).unwrap();
+        assert!(app.picker_new_name.is_empty());
+        assert!(path.is_file());
+        app.new_name = "Saved Person".into();
+        app.save_person();
+        app.picker_new_name = "keep on failure".into();
+        assert!(app.switch_database(&path, true).is_err());
+        assert_eq!(app.picker_new_name, "keep on failure");
+        assert_eq!(
+            Store::open_existing(&path).unwrap().load_people().unwrap()[0].name,
+            "Saved Person"
+        );
+    }
+
+    #[test]
+    fn recent_databases_keep_four_unique_successful_opens_and_persist_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("first.ech"));
+        let settings = dir.path().join("last-database.txt");
+        let history = dir.path().join("recent-databases.txt");
+        app.settings_path = Some(settings.clone());
+        app.remember_database();
+        for i in 0..5 {
+            app.switch_database(&dir.path().join(format!("tree {i}.ech")), true)
+                .unwrap();
+        }
+        assert_eq!(app.recent_databases.len(), 4);
+        assert_eq!(app.recent_databases[0], dir.path().join("tree 4.ech"));
+        assert_eq!(app.recent_databases[3], dir.path().join("tree 1.ech"));
+        let reopen = dir.path().join("tree 2.ech");
+        app.switch_database(&reopen, false).unwrap();
+        assert_eq!(app.recent_databases[0], reopen);
+        assert_eq!(app.recent_databases.len(), 4);
+        assert_eq!(load_last_database(&settings).unwrap(), Some(reopen));
+        assert_eq!(
+            load_recent_databases(&history).unwrap(),
+            app.recent_databases
+        );
+        let before = app.recent_databases.clone();
+        let missing = dir.path().join("missing.ech");
+        assert!(app.switch_database(&missing, false).is_err());
+        assert!(!missing.exists());
+        assert_eq!(app.recent_databases, before);
+        assert_eq!(load_recent_databases(&history).unwrap(), before);
+        let equivalent = dir.path().join(".").join("tree 2.ech");
+        app.switch_database(&equivalent, false).unwrap();
+        assert_eq!(app.recent_databases, before);
+    }
+
+    #[test]
+    fn database_navigation_keeps_sidebar_and_renders_files_in_central_panel() {
+        fn frame(
+            ctx: &egui::Context,
+            app: &mut EchelonApp,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_app(ui),
+            )
+        }
+        fn collect(shape: &egui::epaint::Shape, labels: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => labels.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, labels);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn labels(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+            let mut labels = Vec::new();
+            for shape in &output.shapes {
+                collect(&shape.shape, &mut labels);
+            }
+            labels
+        }
+        fn click(ctx: &egui::Context, app: &mut EchelonApp, pos: egui::Pos2) {
+            for pressed in [true, false] {
+                frame(
+                    ctx,
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("family.ech"));
+        app.new_name = "Alex One".into();
+        app.save_person();
+        let selected = app.selected_id.clone();
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Palette::default_theme());
+        let output = frame(&ctx, &mut app, vec![]);
+        let initial = labels(&output);
+        let database = initial
+            .iter()
+            .find(|(text, _)| text == "Database")
+            .unwrap()
+            .1;
+        let profile = initial
+            .iter()
+            .find(|(text, _)| text == "Profile")
+            .unwrap()
+            .1;
+        let tree = initial
+            .iter()
+            .find(|(text, _)| text == "Tree view")
+            .unwrap()
+            .1;
+        assert!(database.x < profile.x && profile.x < tree.x);
+        click(&ctx, &mut app, database);
+        assert_eq!(app.view, MainView::Database);
+        let output = frame(&ctx, &mut app, vec![]);
+        let current = labels(&output);
+        assert!(current.iter().any(|(text, _)| text == "People"));
+        assert!(current.iter().any(|(text, _)| text.contains("Alex One")));
+        assert!(current.iter().any(|(text, _)| text == "family.ech"));
+        assert!(current.iter().any(|(text, _)| text == "·  1 person"));
+        for title in [
+            "Browse…",
+            "Create database",
+            "Import GEDCOM",
+            "Export GEDCOM",
+        ] {
+            assert!(current.iter().any(|(text, _)| text == title));
+        }
+        assert!(
+            !current
+                .iter()
+                .any(|(text, _)| text == "Back" || text == "Import / Export")
+        );
+        for hidden in ["Open database", "Locations", "Up"] {
+            assert!(!current.iter().any(|(text, _)| text == hidden));
+        }
+        assert!(app.picker_task.is_none());
+        assert_eq!(app.selected_id, selected);
+        for task in [
+            PickerTab::Open,
+            PickerTab::New,
+            PickerTab::Import,
+            PickerTab::Export,
+        ] {
+            let output = frame(&ctx, &mut app, vec![]);
+            let position = labels(&output)
+                .iter()
+                .find(|(text, _)| {
+                    text == if task == PickerTab::Open {
+                        "Browse…"
+                    } else {
+                        task.title()
+                    }
+                })
+                .unwrap()
+                .1;
+            click(&ctx, &mut app, position);
+            assert_eq!(app.picker_task, Some(task));
+            let output = frame(&ctx, &mut app, vec![]);
+            let task_labels = labels(&output);
+            assert!(task_labels.iter().any(|(text, _)| text == "Locations"));
+            assert!(task_labels.iter().any(|(text, _)| text == "Up"));
+            if let Some(action) = match task {
+                PickerTab::New => Some("Create"),
+                PickerTab::Export => Some("Export"),
+                _ => None,
+            } {
+                let position = task_labels
+                    .iter()
+                    .find(|(text, _)| text == action)
+                    .unwrap()
+                    .1;
+                assert!(
+                    position.x > database.x && position.y < 900.0,
+                    "file action remains in the central viewport"
+                );
+            }
+            // Changing tasks cancels the prior task's pending file operation.
+            app.pending_switch = Some((dir.path().join("cancelled.ech"), true));
+            app.pending_import = Some(dir.path().join("cancelled.ged"));
+            let other = if task == PickerTab::Open {
+                PickerTab::New
+            } else {
+                PickerTab::Open
+            };
+            let position = task_labels
+                .iter()
+                .find(|(text, _)| {
+                    text == if other == PickerTab::Open {
+                        "Browse…"
+                    } else {
+                        other.title()
+                    }
+                })
+                .unwrap()
+                .1;
+            click(&ctx, &mut app, position);
+            assert!(app.pending_switch.is_none() && app.pending_import.is_none());
+        }
+        app.pending_switch = Some((dir.path().join("other.ech"), true));
+        app.pending_import = Some(dir.path().join("import.ged"));
+        click(&ctx, &mut app, tree);
+        assert_eq!(app.view, MainView::Tree);
+        assert!(app.pending_switch.is_none() && app.pending_import.is_none());
+        click(&ctx, &mut app, profile);
+        assert_eq!(app.view, MainView::Profile);
+        assert_eq!(app.selected_id, selected);
+        app.remember_database();
+        let recent = dir.path().join("recent-example.ech");
+        Store::open(&recent)
+            .unwrap()
+            .add_person("Recent Person", None)
+            .unwrap();
+        app.recent_databases.push(recent.clone());
+        click(&ctx, &mut app, database);
+        let output = frame(&ctx, &mut app, vec![]);
+        let visible = labels(&output);
+        let heading = visible
+            .iter()
+            .find(|(text, _)| text == "Recent databases")
+            .unwrap()
+            .1;
+        let filename = visible
+            .iter()
+            .find(|(text, _)| text == "family.ech")
+            .unwrap()
+            .1;
+        assert!(heading.y > filename.y);
+        let recent_button = visible
+            .iter()
+            .find(|(text, _)| text == "recent-example.ech")
+            .unwrap()
+            .1;
+        click(&ctx, &mut app, recent_button);
+        assert_eq!(app.database_path, recent.display().to_string());
+        assert_eq!(app.people[0].name, "Recent Person");
+        assert_eq!(app.recent_databases[0], recent);
+        assert!(app.pending_switch.is_none());
+    }
 
     #[test]
     fn person_picker_stays_open_for_filter_clicks_and_typing_then_selects_result() {

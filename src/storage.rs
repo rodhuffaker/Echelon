@@ -2,8 +2,24 @@ use crate::{Event, Person, Source};
 use rusqlite::{Connection, params};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub id: i64,
+    pub label: String,
+    pub summary: String,
+    pub created_at: Option<String>,
+    pub applied: bool,
+    pub record_count: usize,
+}
+
 pub struct Store {
-    connection: Connection,
+    pub(crate) connection: Connection,
+    pub(crate) database_path: PathBuf,
+    pub(crate) last_backup: Option<std::time::Instant>,
+    pub(crate) inside_action: bool,
+    pub(crate) undo_label: Option<String>,
+    pub(crate) redo_label: Option<String>,
+    pub(crate) history: Vec<HistoryEntry>,
 }
 
 impl Store {
@@ -16,7 +32,7 @@ impl Store {
         check.prepare("SELECT id, name, birth_place FROM person LIMIT 0")?;
         check.prepare("SELECT parent_id, child_id FROM parent_child LIMIT 0")?;
         let version: i64 = check.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 4 {
+        if version > 6 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
@@ -32,10 +48,14 @@ impl Store {
         }
         let connection = Connection::open(path)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 4 {
+        if version > 6 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
+        }
+        // Preserve the original file before any schema upgrade.
+        if version < 6 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
+            crate::safety::create_backup(&connection, path)?;
         }
         connection.execute_batch(
             "PRAGMA foreign_keys = ON;
@@ -123,26 +143,39 @@ impl Store {
                     Err(error)
                 })?;
         }
-        Ok(Self { connection })
+        crate::safety::initialize_history(&connection)?;
+        let mut store = Self {
+            connection,
+            database_path: path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+            last_backup: None,
+            inside_action: false,
+            undo_label: None,
+            redo_label: None,
+            history: Vec::new(),
+        };
+        store.refresh_history()?;
+        Ok(store)
     }
 
     pub fn add_person(&mut self, name: &str, place: Option<&str>) -> rusqlite::Result<Person> {
-        self.connection.execute(
-            "INSERT INTO person(name, birth_place) VALUES (?1, ?2)",
-            params![name.trim(), place.map(str::trim).filter(|p| !p.is_empty())],
-        )?;
-        Ok(Person {
-            id: format!("I{}", self.connection.last_insert_rowid()),
-            name: name.trim().to_owned(),
-            aliases: Vec::new(),
-            sex: None,
-            birth_place: place
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(str::to_owned),
-            birth_date: None,
-            death_date: None,
-            death_place: None,
+        self.edit("Add person", |store| {
+            store.connection.execute(
+                "INSERT INTO person(name, birth_place) VALUES (?1, ?2)",
+                params![name.trim(), place.map(str::trim).filter(|p| !p.is_empty())],
+            )?;
+            Ok(Person {
+                id: format!("I{}", store.connection.last_insert_rowid()),
+                name: name.trim().to_owned(),
+                aliases: Vec::new(),
+                sex: None,
+                birth_place: place
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned),
+                birth_date: None,
+                death_date: None,
+                death_place: None,
+            })
         })
     }
 
@@ -156,6 +189,7 @@ impl Store {
         death_date: Option<&str>,
         death_place: Option<&str>,
     ) -> rusqlite::Result<Person> {
+        self.edit("Edit person", |store| {
         let db_id = parse_id(id)?;
         let name = name.trim();
         if name.is_empty() {
@@ -163,52 +197,58 @@ impl Store {
                 "Name cannot be empty".into(),
             ));
         }
-        let updated = self.connection.execute(
+        let updated = store.connection.execute(
             "UPDATE person SET name = ?1, sex = ?2, birth_place = ?3, birth_date = ?4, death_date = ?5, death_place = ?6 WHERE id = ?7",
             params![name, clean_optional(sex), clean_optional(birth_place), clean_optional(birth_date), clean_optional(death_date), clean_optional(death_place), db_id],
         )?;
         if updated != 1 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        self.load_people()?
+        store.load_people()?
             .into_iter()
             .find(|p| p.id == id)
             .ok_or(rusqlite::Error::QueryReturnedNoRows)
+
+        })
     }
 
     pub fn remove_parent(&mut self, parent: &str, child: &str) -> rusqlite::Result<()> {
-        let removed = self.connection.execute(
-            "DELETE FROM parent_child WHERE parent_id = ?1 AND child_id = ?2",
-            params![parse_id(parent)?, parse_id(child)?],
-        )?;
-        if removed != 1 {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
-        Ok(())
+        self.edit("Unlink parent", |store| {
+            let removed = store.connection.execute(
+                "DELETE FROM parent_child WHERE parent_id = ?1 AND child_id = ?2",
+                params![parse_id(parent)?, parse_id(child)?],
+            )?;
+            if removed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
     }
 
     /// Permanently delete a person along with their aliases and every
     /// parent/child link they are part of. Atomic: nothing changes unless the
     /// person existed and the whole deletion succeeds.
     pub fn delete_person(&mut self, id: &str) -> rusqlite::Result<()> {
-        let db_id = parse_id(id)?;
-        let tx = self.connection.transaction()?;
-        tx.execute(
-            "DELETE FROM event WHERE person_id = ?1 OR partner_id = ?1",
-            params![db_id],
-        )?;
-        tx.execute(
-            "DELETE FROM parent_child WHERE parent_id = ?1 OR child_id = ?1",
-            params![db_id],
-        )?;
-        tx.execute("DELETE FROM alias WHERE person_id = ?1", params![db_id])?;
-        let removed = tx.execute("DELETE FROM person WHERE id = ?1", params![db_id])?;
-        if removed != 1 {
-            // Dropping `tx` without commit rolls back the link/alias deletes.
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
-        tx.commit()?;
-        Ok(())
+        self.edit("Delete person", |store| {
+            let db_id = parse_id(id)?;
+            let tx = store.connection.savepoint()?;
+            tx.execute(
+                "DELETE FROM event WHERE person_id = ?1 OR partner_id = ?1",
+                params![db_id],
+            )?;
+            tx.execute(
+                "DELETE FROM parent_child WHERE parent_id = ?1 OR child_id = ?1",
+                params![db_id],
+            )?;
+            tx.execute("DELETE FROM alias WHERE person_id = ?1", params![db_id])?;
+            let removed = tx.execute("DELETE FROM person WHERE id = ?1", params![db_id])?;
+            if removed != 1 {
+                // Dropping `tx` without commit rolls back the link/alias deletes.
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     /// Import a parsed GEDCOM tree into this database in one transaction.
@@ -220,7 +260,8 @@ impl Store {
     /// number of people imported. People with no usable name are stored as
     /// "Unknown"; self-links and duplicate links are skipped.
     pub fn import_gedcom(&mut self, tree: &crate::gedcom::GedcomTree) -> rusqlite::Result<usize> {
-        let tx = self.connection.transaction()?;
+        self.edit("Import GEDCOM", |store| {
+        let tx = store.connection.savepoint()?;
         let mut id_of: std::collections::HashMap<&str, i64> =
             std::collections::HashMap::with_capacity(tree.people.len());
         for person in &tree.people {
@@ -278,31 +319,37 @@ impl Store {
         }
         tx.commit()?;
         Ok(tree.people.len())
+
+        })
     }
 
     pub fn add_alias(&mut self, person: &str, value: &str) -> rusqlite::Result<()> {
-        let value = value.trim();
-        if value.is_empty() {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "Alias cannot be empty".into(),
-            ));
-        }
-        self.connection.execute(
-            "INSERT INTO alias(person_id, value) VALUES (?1, ?2)",
-            params![parse_id(person)?, value],
-        )?;
-        Ok(())
+        self.edit("Add alternate name", |store| {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "Alias cannot be empty".into(),
+                ));
+            }
+            store.connection.execute(
+                "INSERT INTO alias(person_id, value) VALUES (?1, ?2)",
+                params![parse_id(person)?, value],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn remove_alias(&mut self, person: &str, value: &str) -> rusqlite::Result<()> {
-        let removed = self.connection.execute(
-            "DELETE FROM alias WHERE person_id = ?1 AND value = ?2",
-            params![parse_id(person)?, value],
-        )?;
-        if removed != 1 {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
-        Ok(())
+        self.edit("Remove alternate name", |store| {
+            let removed = store.connection.execute(
+                "DELETE FROM alias WHERE person_id = ?1 AND value = ?2",
+                params![parse_id(person)?, value],
+            )?;
+            if removed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
     }
 
     pub fn load_people(&self) -> rusqlite::Result<Vec<Person>> {
@@ -343,32 +390,34 @@ impl Store {
         Ok(people)
     }
     pub fn add_parent(&mut self, parent: &str, child: &str) -> rusqlite::Result<()> {
-        let parent_id = parse_id(parent)?;
-        let child_id = parse_id(child)?;
-        if parent_id == child_id {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "A person cannot be their own parent".into(),
-            ));
-        }
-        let creates_cycle: bool = self.connection.query_row(
-            "WITH RECURSIVE descendants(id) AS (
+        self.edit("Link parent", |store| {
+            let parent_id = parse_id(parent)?;
+            let child_id = parse_id(child)?;
+            if parent_id == child_id {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "A person cannot be their own parent".into(),
+                ));
+            }
+            let creates_cycle: bool = store.connection.query_row(
+                "WITH RECURSIVE descendants(id) AS (
                 SELECT child_id FROM parent_child WHERE parent_id = ?1
                 UNION
                 SELECT pc.child_id FROM parent_child pc JOIN descendants d ON pc.parent_id = d.id
              ) SELECT EXISTS(SELECT 1 FROM descendants WHERE id = ?2)",
-            params![child_id, parent_id],
-            |row| row.get(0),
-        )?;
-        if creates_cycle {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "This link would create a family-tree cycle".into(),
-            ));
-        }
-        self.connection.execute(
-            "INSERT INTO parent_child(parent_id, child_id) VALUES (?1, ?2)",
-            params![parent_id, child_id],
-        )?;
-        Ok(())
+                params![child_id, parent_id],
+                |row| row.get(0),
+            )?;
+            if creates_cycle {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "This link would create a family-tree cycle".into(),
+                ));
+            }
+            store.connection.execute(
+                "INSERT INTO parent_child(parent_id, child_id) VALUES (?1, ?2)",
+                params![parent_id, child_id],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn all_links(&self) -> rusqlite::Result<Vec<(String, String)>> {
@@ -413,25 +462,27 @@ impl Store {
         date: Option<&str>,
         place: Option<&str>,
     ) -> rusqlite::Result<Event> {
-        let first = parse_id(person)?;
-        let second = parse_id(spouse)?;
-        if first == second {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "Choose a different person as spouse".into(),
-            ));
-        }
-        let exists: bool = self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM event WHERE lower(trim(kind)) IN ('marriage', 'marr')
+        self.edit("Link spouse", |store| {
+            let first = parse_id(person)?;
+            let second = parse_id(spouse)?;
+            if first == second {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "Choose a different person as spouse".into(),
+                ));
+            }
+            let exists: bool = store.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM event WHERE lower(trim(kind)) IN ('marriage', 'marr')
              AND ((person_id = ?1 AND partner_id = ?2) OR (person_id = ?2 AND partner_id = ?1)))",
-            params![first, second],
-            |row| row.get(0),
-        )?;
-        if exists {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "These people are already linked as spouses".into(),
-            ));
-        }
-        self.add_event("Marriage", person, Some(spouse), date, place, None)
+                params![first, second],
+                |row| row.get(0),
+            )?;
+            if exists {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "These people are already linked as spouses".into(),
+                ));
+            }
+            store.add_event("Marriage", person, Some(spouse), date, place, None)
+        })
     }
 
     pub fn load_marriages(&self) -> rusqlite::Result<Vec<Event>> {
@@ -447,20 +498,22 @@ impl Store {
     }
 
     pub fn add_source(&mut self, title: &str, detail: Option<&str>) -> rusqlite::Result<Source> {
-        let title = title.trim();
-        if title.is_empty() {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "Source title cannot be empty".into(),
-            ));
-        }
-        self.connection.execute(
-            "INSERT INTO source(title, detail) VALUES (?1, ?2)",
-            params![title, clean_optional(detail)],
-        )?;
-        Ok(Source {
-            id: format!("S{}", self.connection.last_insert_rowid()),
-            title: title.to_owned(),
-            detail: clean_optional(detail).map(str::to_owned),
+        self.edit("Add source", |store| {
+            let title = title.trim();
+            if title.is_empty() {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "Source title cannot be empty".into(),
+                ));
+            }
+            store.connection.execute(
+                "INSERT INTO source(title, detail) VALUES (?1, ?2)",
+                params![title, clean_optional(detail)],
+            )?;
+            Ok(Source {
+                id: format!("S{}", store.connection.last_insert_rowid()),
+                title: title.to_owned(),
+                detail: clean_optional(detail).map(str::to_owned),
+            })
         })
     }
 
@@ -470,41 +523,45 @@ impl Store {
         title: &str,
         detail: Option<&str>,
     ) -> rusqlite::Result<Source> {
-        let db_id = parse_prefixed(id, 'S')?;
-        let title = title.trim();
-        if title.is_empty() {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "Source title cannot be empty".into(),
-            ));
-        }
-        let updated = self.connection.execute(
-            "UPDATE source SET title = ?1, detail = ?2 WHERE id = ?3",
-            params![title, clean_optional(detail), db_id],
-        )?;
-        if updated != 1 {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
-        Ok(Source {
-            id: id.to_owned(),
-            title: title.to_owned(),
-            detail: clean_optional(detail).map(str::to_owned),
+        self.edit("Edit source", |store| {
+            let db_id = parse_prefixed(id, 'S')?;
+            let title = title.trim();
+            if title.is_empty() {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "Source title cannot be empty".into(),
+                ));
+            }
+            let updated = store.connection.execute(
+                "UPDATE source SET title = ?1, detail = ?2 WHERE id = ?3",
+                params![title, clean_optional(detail), db_id],
+            )?;
+            if updated != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(Source {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                detail: clean_optional(detail).map(str::to_owned),
+            })
         })
     }
 
     /// Delete a source; events citing it keep their data but lose the citation.
     pub fn delete_source(&mut self, id: &str) -> rusqlite::Result<()> {
-        let db_id = parse_prefixed(id, 'S')?;
-        let tx = self.connection.transaction()?;
-        tx.execute(
-            "UPDATE event SET source_id = NULL WHERE source_id = ?1",
-            params![db_id],
-        )?;
-        let removed = tx.execute("DELETE FROM source WHERE id = ?1", params![db_id])?;
-        if removed != 1 {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
-        tx.commit()?;
-        Ok(())
+        self.edit("Delete source", |store| {
+            let db_id = parse_prefixed(id, 'S')?;
+            let tx = store.connection.savepoint()?;
+            tx.execute(
+                "UPDATE event SET source_id = NULL WHERE source_id = ?1",
+                params![db_id],
+            )?;
+            let removed = tx.execute("DELETE FROM source WHERE id = ?1", params![db_id])?;
+            if removed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn load_sources(&self) -> rusqlite::Result<Vec<Source>> {
@@ -530,40 +587,42 @@ impl Store {
         place: Option<&str>,
         source: Option<&str>,
     ) -> rusqlite::Result<Event> {
-        let kind = kind.trim();
-        if kind.is_empty() {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "Event kind cannot be empty".into(),
-            ));
-        }
-        let person_id = parse_id(person)?;
-        let partner_id = partner.map(parse_id).transpose()?;
-        if partner_id == Some(person_id) {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "An event partner cannot be the same person".into(),
-            ));
-        }
-        let source_id = source.map(|s| parse_prefixed(s, 'S')).transpose()?;
-        self.connection.execute(
-            "INSERT INTO event(kind, person_id, partner_id, date, place, source_id)
+        self.edit("Add event", |store| {
+            let kind = kind.trim();
+            if kind.is_empty() {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "Event kind cannot be empty".into(),
+                ));
+            }
+            let person_id = parse_id(person)?;
+            let partner_id = partner.map(parse_id).transpose()?;
+            if partner_id == Some(person_id) {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "An event partner cannot be the same person".into(),
+                ));
+            }
+            let source_id = source.map(|s| parse_prefixed(s, 'S')).transpose()?;
+            store.connection.execute(
+                "INSERT INTO event(kind, person_id, partner_id, date, place, source_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                kind,
-                person_id,
-                partner_id,
-                clean_optional(date),
-                clean_optional(place),
-                source_id
-            ],
-        )?;
-        Ok(Event {
-            id: format!("E{}", self.connection.last_insert_rowid()),
-            kind: kind.to_owned(),
-            person: person.to_owned(),
-            partner: partner_id.map(|id| format!("I{id}")),
-            date: clean_optional(date).map(str::to_owned),
-            place: clean_optional(place).map(str::to_owned),
-            source: source_id.map(|id| format!("S{id}")),
+                params![
+                    kind,
+                    person_id,
+                    partner_id,
+                    clean_optional(date),
+                    clean_optional(place),
+                    source_id
+                ],
+            )?;
+            Ok(Event {
+                id: format!("E{}", store.connection.last_insert_rowid()),
+                kind: kind.to_owned(),
+                person: person.to_owned(),
+                partner: partner_id.map(|id| format!("I{id}")),
+                date: clean_optional(date).map(str::to_owned),
+                place: clean_optional(place).map(str::to_owned),
+                source: source_id.map(|id| format!("S{id}")),
+            })
         })
     }
 
@@ -576,42 +635,46 @@ impl Store {
         place: Option<&str>,
         source: Option<&str>,
     ) -> rusqlite::Result<()> {
-        let db_id = parse_prefixed(id, 'E')?;
-        let kind = kind.trim();
-        if kind.is_empty() {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "Event kind cannot be empty".into(),
-            ));
-        }
-        let partner_id = partner.map(parse_id).transpose()?;
-        let source_id = source.map(|s| parse_prefixed(s, 'S')).transpose()?;
-        let updated = self.connection.execute(
-            "UPDATE event SET kind = ?1, partner_id = ?2, date = ?3, place = ?4, source_id = ?5
+        self.edit("Edit event", |store| {
+            let db_id = parse_prefixed(id, 'E')?;
+            let kind = kind.trim();
+            if kind.is_empty() {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "Event kind cannot be empty".into(),
+                ));
+            }
+            let partner_id = partner.map(parse_id).transpose()?;
+            let source_id = source.map(|s| parse_prefixed(s, 'S')).transpose()?;
+            let updated = store.connection.execute(
+                "UPDATE event SET kind = ?1, partner_id = ?2, date = ?3, place = ?4, source_id = ?5
              WHERE id = ?6 AND (?2 IS NULL OR ?2 <> person_id)",
-            params![
-                kind,
-                partner_id,
-                clean_optional(date),
-                clean_optional(place),
-                source_id,
-                db_id
-            ],
-        )?;
-        if updated != 1 {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
-        Ok(())
+                params![
+                    kind,
+                    partner_id,
+                    clean_optional(date),
+                    clean_optional(place),
+                    source_id,
+                    db_id
+                ],
+            )?;
+            if updated != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
     }
 
     pub fn delete_event(&mut self, id: &str) -> rusqlite::Result<()> {
-        let removed = self.connection.execute(
-            "DELETE FROM event WHERE id = ?1",
-            params![parse_prefixed(id, 'E')?],
-        )?;
-        if removed != 1 {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
-        Ok(())
+        self.edit("Remove event", |store| {
+            let removed = store.connection.execute(
+                "DELETE FROM event WHERE id = ?1",
+                params![parse_prefixed(id, 'E')?],
+            )?;
+            if removed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
     }
 
     pub fn load_events(&self) -> rusqlite::Result<Vec<Event>> {
