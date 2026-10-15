@@ -9,6 +9,14 @@ struct EchelonApp {
     store: Option<Store>,
     people: Vec<Person>,
     links: Vec<(String, String)>,
+    marriages: Vec<echelon::Event>,
+    spouse_form_for: Option<String>,
+    spouse_suggestions: Vec<(String, usize)>,
+    selected_spouse: Option<String>,
+    spouse_query: PersonPickerState,
+    marriage_date: String,
+    marriage_place: String,
+    pending_marriage_unlink: Option<String>,
     query: String,
     new_name: String,
     new_place: String,
@@ -16,6 +24,8 @@ struct EchelonApp {
     new_alias: String,
     selected_id: Option<String>,
     selected_parent: Option<String>,
+    parent_query: PersonPickerState,
+    parent_query_for: Option<String>,
     edit_name: String,
     edit_place: String,
     edit_sex: String,
@@ -38,6 +48,10 @@ struct EchelonApp {
     export_name: String,
     picker_tab: PickerTab,
     show_tree: bool,
+    adding_person: bool,
+    search_cache: Option<(String, Vec<(usize, Option<String>)>)>,
+    tree_cache: Option<(String, echelon::tree::Layout)>,
+    tree_labels: std::collections::HashMap<String, (String, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,14 +73,18 @@ impl PickerTab {
 
 impl EchelonApp {
     fn open(path: &Path) -> Self {
-        let (store, people, links, notice) = match Store::open(path).and_then(|store| {
+        let (store, people, links, marriages, notice) = match Store::open(path).and_then(|store| {
             let people = store.load_people()?;
             let links = store.all_links()?;
-            Ok((store, people, links))
+            let marriages = store.load_marriages()?;
+            Ok((store, people, links, marriages))
         }) {
-            Ok((store, people, links)) => (Some(store), people, links, String::new()),
+            Ok((store, people, links, marriages)) => {
+                (Some(store), people, links, marriages, String::new())
+            }
             Err(error) => (
                 None,
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 format!("Database unavailable: {error}. Adding people is disabled."),
@@ -76,6 +94,14 @@ impl EchelonApp {
             store,
             people,
             links,
+            marriages,
+            spouse_form_for: None,
+            spouse_suggestions: Vec::new(),
+            selected_spouse: None,
+            spouse_query: PersonPickerState::default(),
+            marriage_date: String::new(),
+            marriage_place: String::new(),
+            pending_marriage_unlink: None,
             notice,
             query: String::new(),
             new_name: String::new(),
@@ -84,6 +110,8 @@ impl EchelonApp {
             new_alias: String::new(),
             selected_id: None,
             selected_parent: None,
+            parent_query: PersonPickerState::default(),
+            parent_query_for: None,
             edit_name: String::new(),
             edit_place: String::new(),
             edit_sex: String::new(),
@@ -108,10 +136,50 @@ impl EchelonApp {
             export_name: "echelon-export.ged".to_owned(),
             picker_tab: PickerTab::Open,
             show_tree: false,
+            adding_person: false,
+            search_cache: None,
+            tree_cache: None,
+            tree_labels: std::collections::HashMap::new(),
         }
     }
 
+    // Called on every data-changing path, including imports and database switches.
+    fn invalidate_views(&mut self) {
+        self.spouse_form_for = None;
+        self.parent_query.matches = None;
+        self.spouse_query.matches = None;
+        self.search_cache = None;
+        self.tree_cache = None;
+        self.tree_labels.clear();
+    }
+
+    fn refresh_search(&mut self) {
+        if self
+            .search_cache
+            .as_ref()
+            .is_some_and(|(query, _)| query == &self.query)
+        {
+            return;
+        }
+        let rows = if self.query.trim().is_empty() {
+            (0..self.people.len()).map(|index| (index, None)).collect()
+        } else {
+            let indices: std::collections::HashMap<&str, usize> = self
+                .people
+                .iter()
+                .enumerate()
+                .map(|(index, person)| (person.id.as_str(), index))
+                .collect();
+            search_with_family(&self.people, &self.links, &self.query)
+                .into_iter()
+                .map(|result| (indices[result.person.id.as_str()], Some(result.reason)))
+                .collect()
+        };
+        self.search_cache = Some((self.query.clone(), rows));
+    }
+
     fn save_person(&mut self) {
+        self.invalidate_views();
         let Some(store) = self.store.as_mut() else {
             self.notice = "Database unavailable. Nothing was saved.".into();
             return;
@@ -136,6 +204,7 @@ impl EchelonApp {
                 self.selected_id = Some(person.id.clone());
                 self.new_alias.clear();
                 self.people.push(person);
+                self.adding_person = false;
                 self.new_name.clear();
                 self.new_place.clear();
                 self.new_sex.clear();
@@ -145,6 +214,7 @@ impl EchelonApp {
         }
     }
     fn link_parent(&mut self, parent_id: &str) {
+        self.invalidate_views();
         let Some(child_id) = self.selected_id.as_deref() else {
             self.notice = "Select a child first.".into();
             return;
@@ -205,6 +275,7 @@ impl EchelonApp {
     }
 
     fn save_edit(&mut self) {
+        self.invalidate_views();
         let (Some(store), Some(id)) = (self.store.as_mut(), self.editing_id.as_deref()) else {
             self.notice = "No editable person selected.".into();
             return;
@@ -230,6 +301,7 @@ impl EchelonApp {
     }
 
     fn confirm_unlink(&mut self) {
+        self.invalidate_views();
         let Some((parent, child)) = self.pending_unlink.take() else {
             return;
         };
@@ -248,6 +320,7 @@ impl EchelonApp {
     }
 
     fn confirm_delete(&mut self) {
+        self.invalidate_views();
         let Some(id) = self.pending_delete.take() else {
             return;
         };
@@ -258,6 +331,8 @@ impl EchelonApp {
         match store.delete_person(&id) {
             Ok(()) => {
                 self.people.retain(|p| p.id != id);
+                self.marriages
+                    .retain(|m| m.person != id && m.partner.as_deref() != Some(id.as_str()));
                 self.links
                     .retain(|(parent, child)| parent != &id && child != &id);
                 if self.selected_id.as_deref() == Some(id.as_str()) {
@@ -271,6 +346,7 @@ impl EchelonApp {
         }
     }
     fn save_alias(&mut self) {
+        self.invalidate_views();
         let (Some(store), Some(id)) = (self.store.as_mut(), self.selected_id.as_deref()) else {
             self.notice = "Select a person first.".into();
             return;
@@ -289,6 +365,7 @@ impl EchelonApp {
     }
 
     fn remove_alias(&mut self, value: &str) {
+        self.invalidate_views();
         let (Some(store), Some(id)) = (self.store.as_mut(), self.selected_id.as_deref()) else {
             return;
         };
@@ -306,6 +383,7 @@ impl EchelonApp {
         }
     }
     fn switch_database(&mut self, path: &Path, create: bool) -> Result<(), String> {
+        self.invalidate_views();
         if create && path.exists() {
             return Err(format!("File already exists: {}", path.display()));
         }
@@ -321,6 +399,12 @@ impl EchelonApp {
         let links = store
             .all_links()
             .map_err(|error| format!("Cannot load family: {error}"))?;
+        let marriages = store
+            .load_marriages()
+            .map_err(|error| format!("Cannot load marriages: {error}"))?;
+        self.marriages = marriages;
+        self.spouse_form_for = None;
+        self.parent_query_for = None;
         self.database_path = path
             .canonicalize()
             .unwrap_or_else(|_| path.to_path_buf())
@@ -351,6 +435,7 @@ impl EchelonApp {
     /// then refresh the in-memory people and link cache. Additive: existing
     /// records are untouched.
     fn import_gedcom_file(&mut self, path: &Path) -> Result<(), String> {
+        self.invalidate_views();
         let Some(store) = self.store.as_mut() else {
             return Err("No database is open to import into.".into());
         };
@@ -367,6 +452,10 @@ impl EchelonApp {
         self.links = store
             .all_links()
             .map_err(|error| format!("Imported, but reload failed: {error}"))?;
+        self.marriages = store
+            .load_marriages()
+            .map_err(|error| format!("Imported, but marriage reload failed: {error}"))?;
+        self.spouse_form_for = None;
         self.query.clear();
         self.selected_id = None;
         self.selected_parent = None;
@@ -383,7 +472,8 @@ impl EchelonApp {
 
     /// Write the current in-memory people and links out as a GEDCOM file.
     fn export_gedcom_file(&mut self, path: &Path) -> Result<(), String> {
-        let text = echelon::gedcom::write(&self.people, &self.links);
+        let text =
+            echelon::gedcom::write_with_marriages(&self.people, &self.links, &self.marriages);
         std::fs::write(path, text).map_err(|error| format!("Cannot write file: {error}"))?;
         self.notice = format!(
             "Exported {} people to {}.",
@@ -404,18 +494,25 @@ impl EchelonApp {
             );
             return;
         };
-        let lay = echelon::tree::layout(&self.links, &focus, 4, 4);
+        if self.tree_cache.as_ref().is_none_or(|(id, _)| id != &focus) {
+            self.tree_cache = Some((
+                focus.clone(),
+                echelon::tree::layout(&self.links, &focus, 4, 4),
+            ));
+        }
+        if self.tree_labels.is_empty() {
+            self.tree_labels = self
+                .people
+                .iter()
+                .map(|p| (p.id.clone(), (p.name.clone(), short_years(p))))
+                .collect();
+        }
+        let lay = &self.tree_cache.as_ref().unwrap().1;
+        let info = &self.tree_labels;
         if lay.nodes.is_empty() {
             ui.label("Nothing to show.");
             return;
         }
-
-        // Display text per person id.
-        let info: std::collections::HashMap<String, (String, String)> = self
-            .people
-            .iter()
-            .map(|p| (p.id.clone(), (p.name.clone(), short_years(p))))
-            .collect();
 
         const COL_W: f32 = 210.0;
         const ROW_H: f32 = 66.0;
@@ -490,6 +587,9 @@ impl EchelonApp {
                 for node in &lay.nodes {
                     let top_left = pos(node.col, node.row);
                     let node_rect = egui::Rect::from_min_size(top_left, egui::vec2(BOX_W, BOX_H));
+                    if !ui.is_rect_visible(node_rect) {
+                        continue;
+                    }
                     let resp = ui.interact(
                         node_rect,
                         ui.id().with(("treenode", &node.id)),
@@ -549,6 +649,372 @@ impl EchelonApp {
             self.pending_delete = None;
         }
     }
+    fn link_spouse(&mut self, person: &str, spouse: &str) {
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        match store.link_spouses(
+            person,
+            spouse,
+            Some(&self.marriage_date),
+            Some(&self.marriage_place),
+        ) {
+            Ok(marriage) => {
+                self.marriages.push(marriage);
+                self.spouse_form_for = None;
+                self.selected_spouse = None;
+                self.marriage_date.clear();
+                self.marriage_place.clear();
+                self.notice = "Spouse relationship saved.".into();
+            }
+            Err(error) => self.notice = format!("Spouse not linked: {error}"),
+        }
+    }
+
+    fn confirm_marriage_unlink(&mut self) {
+        let Some(id) = self.pending_marriage_unlink.take() else {
+            return;
+        };
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        match store.delete_event(&id) {
+            Ok(()) => {
+                self.marriages.retain(|marriage| marriage.id != id);
+                self.spouse_form_for = None;
+                self.notice = "Spouse relationship removed. Both people remain saved.".into();
+            }
+            Err(error) => self.notice = format!("Spouse relationship not removed: {error}"),
+        }
+    }
+
+    /// Suggest co-parents from actual links, never from chart positions alone.
+    /// This work runs only when the person or underlying family data changes.
+    fn prepare_spouse_form(&mut self, person: &str) {
+        if self.spouse_form_for.as_deref() == Some(person) {
+            return;
+        }
+        let children: std::collections::HashSet<&str> = self
+            .links
+            .iter()
+            .filter(|(parent, _)| parent == person)
+            .map(|(_, child)| child.as_str())
+            .collect();
+        let linked: std::collections::HashSet<&str> = self
+            .marriages
+            .iter()
+            .filter_map(|marriage| {
+                if marriage.person == person {
+                    marriage.partner.as_deref()
+                } else if marriage.partner.as_deref() == Some(person) {
+                    Some(marriage.person.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let valid: std::collections::HashSet<&str> =
+            self.people.iter().map(|p| p.id.as_str()).collect();
+        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (parent, child) in &self.links {
+            if parent != person
+                && children.contains(child.as_str())
+                && valid.contains(parent.as_str())
+                && !linked.contains(parent.as_str())
+            {
+                *counts.entry(parent.as_str()).or_default() += 1;
+            }
+        }
+        self.spouse_suggestions = counts
+            .into_iter()
+            .map(|(id, count)| (id.to_owned(), count))
+            .collect();
+        self.spouse_suggestions.sort_by(|(a, ac), (b, bc)| {
+            bc.cmp(ac)
+                .then_with(|| person_id_num(a).cmp(&person_id_num(b)))
+                .then_with(|| a.cmp(b))
+        });
+        self.selected_spouse = if self.spouse_suggestions.len() == 1 {
+            Some(self.spouse_suggestions[0].0.clone())
+        } else {
+            None
+        };
+        self.spouse_form_for = Some(person.to_owned());
+        self.spouse_query.clear();
+        self.marriage_date.clear();
+        self.marriage_place.clear();
+        self.pending_marriage_unlink = None;
+    }
+
+    fn draw_spouses(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
+        self.prepare_spouse_form(&person.id);
+        let mut navigate = None;
+        let mut link = None;
+        let mut unlink = false;
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Spouses & marriage");
+            let mut found = false;
+            for marriage in &self.marriages {
+                let spouse = if marriage.person == person.id { marriage.partner.as_deref() }
+                    else if marriage.partner.as_deref() == Some(person.id.as_str()) { Some(marriage.person.as_str()) }
+                    else { None };
+                let Some(spouse) = spouse.and_then(|id| self.people.iter().find(|p| p.id == id)) else { continue; };
+                found = true;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.link(egui::RichText::new(&spouse.name).size(18.0)).clicked() { navigate = Some(spouse.id.clone()); }
+                    ui.label("Spouse");
+                    if let Some(date) = &marriage.date { ui.label(date); }
+                    if let Some(place) = &marriage.place { ui.label(place); }
+                    if ui.small_button("Unlink…").clicked() { self.pending_marriage_unlink = Some(marriage.id.clone()); }
+                });
+                if self.pending_marriage_unlink.as_deref() == Some(marriage.id.as_str()) {
+                    ui.label(format!("Remove the marriage link to {}? Both people remain saved; this marriage's date, place and citation link will be removed.", spouse.name));
+                    ui.horizontal(|ui| {
+                        if ui.button("Confirm unlink spouse").clicked() { unlink = true; }
+                        if ui.button("Keep marriage").clicked() { self.pending_marriage_unlink = None; }
+                    });
+                }
+            }
+            if !found { ui.label(egui::RichText::new("No spouses linked yet.").color(pal.muted)); }
+            if !self.spouse_suggestions.is_empty() {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Suggested from shared children").color(pal.accent_deep));
+                for (id, count) in &self.spouse_suggestions {
+                    let Some(candidate) = self.people.iter().find(|p| &p.id == id) else { continue; };
+                    ui.push_id(("suggested_spouse", id), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.selectable_label(self.selected_spouse.as_ref() == Some(id), &candidate.name).clicked() {
+                                self.selected_spouse = Some(id.clone());
+                            }
+                            ui.small(format!("{count} shared {}", if *count == 1 { "child" } else { "children" }));
+                            if ui.button("Link spouse").clicked() { link = Some(id.clone()); }
+                        });
+                    });
+                }
+            }
+            ui.add_space(8.0);
+            ui.collapsing("Link a spouse / marriage details", |ui| {
+                ui.label("Choose an existing person. Add them with + in People first if needed.");
+                let mut excluded: std::collections::HashSet<&str> = self.marriages.iter().filter_map(|m| {
+                    if m.person == person.id { m.partner.as_deref() }
+                    else if m.partner.as_deref() == Some(person.id.as_str()) { Some(m.person.as_str()) }
+                    else { None }
+                }).collect();
+                excluded.insert(person.id.as_str());
+                person_picker(ui, ("spouse_picker", &person.id), &self.people, &excluded,
+                    &mut self.selected_spouse, &mut self.spouse_query);
+                ui.add(egui::TextEdit::singleline(&mut self.marriage_date).hint_text("Marriage date (optional, as recorded)"));
+                ui.add(egui::TextEdit::singleline(&mut self.marriage_place).hint_text("Marriage place (optional)"));
+                if ui.add_enabled(self.store.is_some() && self.selected_spouse.is_some(), egui::Button::new("Link spouse")).clicked() {
+                    link = self.selected_spouse.clone();
+                }
+            });
+        });
+        if let Some(spouse) = link {
+            self.link_spouse(&person.id, &spouse);
+        }
+        if unlink {
+            self.confirm_marriage_unlink();
+        }
+        if let Some(id) = navigate {
+            self.selected_id = Some(id);
+            self.new_alias.clear();
+            self.selected_parent = None;
+            self.editing_id = None;
+            self.pending_unlink = None;
+            self.pending_delete = None;
+        }
+    }
+
+    fn draw_profile_dashboard(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        let Some(person) = self
+            .people
+            .iter()
+            .find(|p| Some(p.id.as_str()) == self.selected_id.as_deref())
+            .cloned()
+        else {
+            if !self.people.is_empty() {
+                card_frame(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.heading("Your family history");
+                    ui.label("Select someone from People to explore their profile and family.");
+                });
+            }
+            return;
+        };
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new("PERSON PROFILE")
+                    .small()
+                    .color(pal.accent_deep),
+            );
+            ui.add_space(12.0);
+            ui.label(egui::RichText::new(&person.name).size(34.0).strong());
+            ui.label(
+                egui::RichText::new("Personal details and family relationships")
+                    .size(18.0)
+                    .color(pal.muted),
+            );
+            ui.add_space(12.0);
+            ui.separator();
+            ui.label(
+                egui::RichText::new("Family")
+                    .strong()
+                    .color(pal.accent_deep),
+            );
+        });
+        ui.add_space(14.0);
+        self.draw_spouses(ui, pal, &person);
+        ui.add_space(14.0);
+        let parents: Vec<Person> = self
+            .cached_parents(&person.id)
+            .iter()
+            .filter_map(|id| self.people.iter().find(|p| &p.id == id).cloned())
+            .collect();
+        let mut navigate = None;
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.heading("Family relationships");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Expand tree ↗").clicked() {
+                        self.show_tree = true;
+                    }
+                });
+            });
+            let width = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 265.0), egui::Sense::hover());
+            let count = parents.len().max(2);
+            let gap = 18.0;
+            let box_width = ((width - 24.0 - gap * (count - 1) as f32) / count as f32).min(360.0);
+            let total = count as f32 * box_width + (count - 1) as f32 * gap;
+            let selected = egui::Rect::from_center_size(
+                egui::pos2(rect.center().x, rect.top() + 196.0),
+                egui::vec2(width.min(420.0), 80.0),
+            );
+            let painter = ui.painter();
+            for i in 0..count {
+                let parent = parents.get(i);
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(
+                        rect.center().x - total / 2.0 + i as f32 * (box_width + gap),
+                        rect.top() + 26.0,
+                    ),
+                    egui::vec2(box_width, 64.0),
+                );
+                let from = r.center_bottom();
+                let to = selected.center_top();
+                let stroke = egui::Stroke::new(2.0, pal.hairline);
+                if parent.is_some() {
+                    let mid = rect.top() + 124.0;
+                    painter.line_segment([from, egui::pos2(from.x, mid)], stroke);
+                    painter.line_segment([egui::pos2(from.x, mid), egui::pos2(to.x, mid)], stroke);
+                    painter.line_segment([egui::pos2(to.x, mid), to], stroke);
+                }
+                let response =
+                    ui.interact(r, ui.id().with(("profile_parent", i)), egui::Sense::click());
+                painter.rect(
+                    r,
+                    9,
+                    if response.hovered() {
+                        pal.accent_soft
+                    } else {
+                        pal.accent_tint
+                    },
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    r.left_top() + egui::vec2(16.0, 12.0),
+                    egui::Align2::LEFT_TOP,
+                    truncate(
+                        parent
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("Parent not linked"),
+                        (box_width / 10.0) as usize,
+                    ),
+                    egui::FontId::proportional(18.0),
+                    pal.ink,
+                );
+                painter.text(
+                    r.left_top() + egui::vec2(16.0, 38.0),
+                    egui::Align2::LEFT_TOP,
+                    if parent.is_some() {
+                        "View profile"
+                    } else {
+                        "Link a parent below"
+                    },
+                    egui::FontId::proportional(13.0),
+                    pal.muted,
+                );
+                if response.clicked() {
+                    navigate = parent.map(|p| p.id.clone());
+                }
+            }
+            painter.rect(
+                selected,
+                10,
+                pal.accent,
+                egui::Stroke::new(2.0, pal.accent_deep),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                selected.center() - egui::vec2(0.0, 12.0),
+                egui::Align2::CENTER_CENTER,
+                truncate(&person.name, (selected.width() / 13.0) as usize),
+                egui::FontId::proportional(24.0),
+                pal.on_accent,
+            );
+            painter.text(
+                selected.center() + egui::vec2(0.0, 18.0),
+                egui::Align2::CENTER_CENTER,
+                "Selected person",
+                egui::FontId::proportional(15.0),
+                pal.on_accent,
+            );
+        });
+        ui.add_space(14.0);
+        ui.columns(2, |columns| {
+            card_frame(pal).show(&mut columns[0], |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(105.0);
+                ui.heading("Life events");
+                ui.add_space(10.0);
+                for (label, date, place) in [
+                    ("Birth", &person.birth_date, &person.birth_place),
+                    ("Death", &person.death_date, &person.death_place),
+                ] {
+                    ui.label(format!(
+                        "{label}: {}",
+                        [date.as_deref(), place.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    ));
+                }
+            });
+            card_frame(pal).show(&mut columns[1], |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(105.0);
+                ui.heading("Research");
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("Sources and evidence").color(pal.muted));
+                ui.small("Source editing is not yet available.");
+            });
+        });
+        if let Some(id) = navigate {
+            self.selected_id = Some(id);
+            self.editing_id = None;
+            self.new_alias.clear();
+            self.selected_parent = None;
+            self.pending_unlink = None;
+            self.pending_delete = None;
+        }
+    }
+
     fn draw_database_picker(&mut self, root: &mut egui::Ui) {
         let mut confirmed = false;
         let mut import_confirmed = false;
@@ -867,8 +1333,61 @@ fn file_browser(
 }
 
 impl eframe::App for EchelonApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::from(Palette::by_name(&self.theme_name).parchment).to_array()
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let pal = Palette::by_name(&self.theme_name);
+        // Panel margins and rounded corners expose the root canvas.
+        root.painter()
+            .rect_filled(root.max_rect(), 0, pal.parchment);
+        egui::Panel::top("window_title_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel)
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .show_inside(root, |ui| {
+                ui.horizontal(|ui| {
+                    let controls_width = 126.0;
+                    let title_width = (ui.available_width() - controls_width).max(40.0);
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(title_width, 28.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    ui.painter().text(
+                        rect.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        "Echelon — Genealogy",
+                        egui::FontId::proportional(14.0),
+                        pal.ink,
+                    );
+                    if response.drag_started() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                    if response.double_clicked() {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    if ui.button("−").on_hover_text("Minimize").clicked() {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    if ui
+                        .button(if maximized { "❐" } else { "□" })
+                        .on_hover_text("Maximize / restore")
+                        .clicked()
+                    {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    if ui.button("×").on_hover_text("Close").clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
         if self.picker_open {
             self.draw_database_picker(root);
             return;
@@ -885,24 +1404,18 @@ impl eframe::App for EchelonApp {
         egui::Panel::top("header")
             .frame(
                 egui::Frame::new()
-                    .fill(pal.card)
-                    .inner_margin(egui::Margin::symmetric(16, 14))
-                    .stroke(egui::Stroke::new(1.0, pal.hairline)),
+                    .fill(pal.parchment)
+                    .inner_margin(egui::Margin::symmetric(24, 20)),
             )
             .show_inside(root, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Echelon")
                             .size(30.0)
-                            .strong()
                             .color(pal.accent_deep),
                     );
                     ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("Your family history, without the clutter.")
-                            .italics()
-                            .color(pal.muted),
-                    );
+                    ui.label(egui::RichText::new("/ Family Tree / Person").color(pal.muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .button(format!("Database: {db_label}"))
@@ -944,55 +1457,113 @@ impl eframe::App for EchelonApp {
         }
 
         egui::Panel::left("people")
-            .default_size(300.0)
+            .default_size(320.0)
             .min_size(240.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel)
+                    .corner_radius(12)
+                    .inner_margin(22)
+                    .outer_margin(egui::Margin::symmetric(14, 10)),
+            )
             .show_inside(root, |ui| {
                 ui.add_space(12.0);
-                ui.heading("People");
+                ui.horizontal(|ui| {
+                    ui.heading("People");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(egui::RichText::new("+").size(26.0).color(pal.accent_deep))
+                            .clicked()
+                        {
+                            self.adding_person = !self.adding_person;
+                            self.show_tree = false;
+                        }
+                    });
+                });
+                ui.add_space(12.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("Search people, relatives, dates, places…"),
+                        .hint_text("Find anyone…")
+                        .desired_width(f32::INFINITY)
+                        .min_size(egui::vec2(0.0, 40.0)),
                 );
                 ui.add_space(8.0);
                 if self.people.is_empty() {
                     ui.label("No people yet. Add your first person on the right.");
                 } else {
-                    let rows: Vec<_> = if self.query.trim().is_empty() {
-                        self.people.iter().map(|p| (p, None)).collect()
-                    } else {
-                        search_with_family(&self.people, &self.links, &self.query)
-                            .into_iter()
-                            .map(|r| (r.person, Some(r.reason)))
-                            .collect()
-                    };
+                    self.refresh_search();
+                    let rows = &self.search_cache.as_ref().unwrap().1;
                     if rows.is_empty() {
                         ui.label("No matches. Try a different spelling or place.");
                     }
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for (person, reason) in rows {
-                            let label = format!("{}  ·  {}", person.name, person.id);
-                            if ui
-                                .selectable_label(
-                                    self.selected_id.as_deref() == Some(&person.id),
-                                    label,
-                                )
-                                .clicked()
-                            {
-                                self.selected_id = Some(person.id.clone());
-                                self.new_alias.clear();
-                                self.selected_parent = None;
-                                self.editing_id = None;
-                                self.pending_unlink = None;
-                                self.pending_delete = None;
+                    let row_height = 82.0;
+                    egui::ScrollArea::vertical().show_rows(
+                        ui,
+                        row_height,
+                        rows.len(),
+                        |ui, visible| {
+                            for row in visible {
+                                let (index, reason) = &rows[row];
+                                let person = &self.people[*index];
+                                ui.push_id(&person.id, |ui| {
+                                    ui.set_min_height(row_height);
+                                    let label = format!(
+                                        "{}\n{}",
+                                        person.name,
+                                        if self.selected_id.as_deref() == Some(&person.id) {
+                                            "Selected"
+                                        } else {
+                                            "View profile"
+                                        }
+                                    );
+                                    let mut text = egui::text::LayoutJob::simple(
+                                        label,
+                                        egui::FontId::proportional(15.0),
+                                        pal.ink,
+                                        (ui.available_width() - 24.0).max(1.0),
+                                    );
+                                    text.wrap.max_rows = 2;
+                                    if ui
+                                        .add_sized(
+                                            [ui.available_width(), 58.0],
+                                            egui::Button::selectable(
+                                                self.selected_id.as_deref() == Some(&person.id),
+                                                text,
+                                            )
+                                            .right_text(""),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.selected_id = Some(person.id.clone());
+                                        self.new_alias.clear();
+                                        self.selected_parent = None;
+                                        self.editing_id = None;
+                                        self.pending_unlink = None;
+                                        self.pending_delete = None;
+                                    }
+                                    // Reserve one fixed-height line so virtualization stays exact.
+                                    let text = reason
+                                        .as_ref()
+                                        .map(|reason| format!("Matched {reason}"))
+                                        .unwrap_or_default();
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(text).small())
+                                            .truncate(),
+                                    );
+                                });
                             }
-                            if let Some(reason) = reason {
-                                ui.small(format!("Matched {reason}"));
-                            }
-                            ui.add_space(6.0);
-                        }
-                    });
+                        },
+                    );
                 }
             });
+
+        if !self.notice.is_empty() {
+            egui::Panel::bottom("status")
+                .frame(egui::Frame::new().fill(pal.parchment).inner_margin(10))
+                .show_inside(root, |ui| {
+                    ui.label(egui::RichText::new(&self.notice).color(pal.accent_deep));
+                });
+        }
 
         let mut link_request = None;
         let mut edit_action = None;
@@ -1000,8 +1571,9 @@ impl eframe::App for EchelonApp {
         let mut delete_action = None;
         let mut save_alias_requested = false;
         let mut remove_alias_requested = None;
-        egui::CentralPanel::default().show_inside(root, |ui| {
-            ui.add_space(12.0);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(pal.parchment).inner_margin(egui::Margin::symmetric(14, 10)))
+            .show_inside(root, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.show_tree, false, "Profile");
                 ui.selectable_value(&mut self.show_tree, true, "Tree view");
@@ -1011,9 +1583,10 @@ impl eframe::App for EchelonApp {
                 self.draw_tree_view(ui, pal);
             } else {
             egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(20.0);
+            if self.adding_person || self.people.is_empty() {
             card_frame(pal).show(ui, |ui| {
-                ui.heading("Start with a person");
+                ui.set_width(ui.available_width());
+                ui.heading("Add a person");
                 ui.label(
                     egui::RichText::new("New people are saved to the current database.")
                         .color(pal.muted),
@@ -1060,6 +1633,8 @@ impl eframe::App for EchelonApp {
                     );
                 }
             });
+            }
+            self.draw_profile_dashboard(ui, pal);
             if let Some(person) = self
                 .people
                 .iter()
@@ -1069,7 +1644,8 @@ impl eframe::App for EchelonApp {
                 let child_ids = self.cached_children(&person.id);
                 ui.add_space(16.0);
                 card_frame(pal).show(ui, |ui| {
-                ui.heading(egui::RichText::new(&person.name).color(pal.accent_deep));
+                ui.set_width(ui.available_width());
+                ui.heading("Profile details & family tools");
                 ui.label(
                     egui::RichText::new(format!("Person ID: {}", person.id))
                         .small()
@@ -1180,23 +1756,15 @@ impl eframe::App for EchelonApp {
                     }
                     ui.add_space(12.0);
                     ui.label("Link an existing person as a parent");
-                    let selected_label = self
-                        .selected_parent
-                        .as_ref()
-                        .and_then(|id| self.people.iter().find(|p| &p.id == id))
-                        .map(|p| p.name.as_str())
-                        .unwrap_or("Choose a person…");
-                    egui::ComboBox::from_id_salt("parent_picker")
-                        .selected_text(selected_label)
-                        .show_ui(ui, |ui| {
-                            for candidate in self.people.iter().filter(|p| p.id != person.id) {
-                                ui.selectable_value(
-                                    &mut self.selected_parent,
-                                    Some(candidate.id.clone()),
-                                    &candidate.name,
-                                );
-                            }
-                        });
+                    if self.parent_query_for.as_deref() != Some(person.id.as_str()) {
+                        self.parent_query_for = Some(person.id.clone());
+                        self.parent_query.clear();
+                    }
+                    let mut excluded: std::collections::HashSet<&str> = self.links.iter()
+                        .filter(|(_, child)| child == &person.id).map(|(parent, _)| parent.as_str()).collect();
+                    excluded.insert(person.id.as_str());
+                    person_picker(ui, ("parent_picker", &person.id), &self.people, &excluded,
+                        &mut self.selected_parent, &mut self.parent_query);
                     if ui
                         .add_enabled(
                             self.selected_parent.is_some(),
@@ -1252,6 +1820,121 @@ impl eframe::App for EchelonApp {
             self.link_parent(&parent);
         }
     }
+}
+
+#[derive(Default)]
+struct PersonPickerState {
+    query: String,
+    matches: Option<(String, Vec<usize>)>,
+}
+
+impl PersonPickerState {
+    fn clear(&mut self) {
+        self.query.clear();
+        self.matches = None;
+    }
+
+    fn refresh(&mut self, people: &[Person]) {
+        if self
+            .matches
+            .as_ref()
+            .is_some_and(|(query, _)| query == &self.query)
+        {
+            return;
+        }
+        let indices = if self.query.trim().is_empty() {
+            (0..people.len()).collect()
+        } else {
+            let by_id: std::collections::HashMap<&str, usize> = people
+                .iter()
+                .enumerate()
+                .map(|(index, person)| (person.id.as_str(), index))
+                .collect();
+            echelon::search(people, &self.query)
+                .into_iter()
+                .map(|result| by_id[result.person.id.as_str()])
+                .collect()
+        };
+        self.matches = Some((self.query.clone(), indices));
+    }
+}
+
+/// Search stays outside the scrolling result list, and clicks inside do not dismiss it.
+fn person_picker(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    people: &[Person],
+    excluded: &std::collections::HashSet<&str>,
+    selected: &mut Option<String>,
+    state: &mut PersonPickerState,
+) -> egui::Response {
+    let salt = egui::Id::new(id_salt);
+    let id = ui.make_persistent_id(egui::Id::new(salt));
+    let was_open = egui::ComboBox::is_open(ui.ctx(), id);
+    let label = selected
+        .as_ref()
+        .and_then(|id| people.iter().find(|person| &person.id == id))
+        .map(|person| format!("{} · {}", person.name, person.id))
+        .unwrap_or_else(|| "Choose a person…".into());
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(label)
+        .width(320.0)
+        .height(340.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show_ui(ui, |ui| {
+            let filter = ui.add(
+                egui::TextEdit::singleline(&mut state.query)
+                    .id(id.with("filter"))
+                    .hint_text("Search name, alternate name, or ID…")
+                    .desired_width(320.0),
+            );
+            if !was_open {
+                filter.request_focus();
+            }
+            state.refresh(people);
+            let candidates: Vec<_> = state
+                .matches
+                .as_ref()
+                .unwrap()
+                .1
+                .iter()
+                .map(|&index| &people[index])
+                .filter(|person| !excluded.contains(person.id.as_str()))
+                .collect();
+            ui.small(format!("{} matching people", candidates.len()));
+            if candidates.is_empty() {
+                ui.label("No matching people available.");
+            }
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt(id.with("results"))
+                .max_height(240.0);
+            if filter.changed() {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            scroll.show_rows(ui, 30.0, candidates.len(), |ui, visible| {
+                for index in visible {
+                    let person = candidates[index];
+                    if ui
+                        .push_id(&person.id, |ui| {
+                            ui.add_sized(
+                                [ui.available_width(), 30.0],
+                                egui::Button::selectable(
+                                    selected.as_deref() == Some(person.id.as_str()),
+                                    format!("{} · {}", person.name, person.id),
+                                )
+                                .right_text(""),
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        *selected = Some(person.id.clone());
+                        ui.close();
+                    }
+                }
+            });
+        })
+        .response
 }
 
 /// Compact "b.1900–d.1970" style lifespan from whatever date text is recorded,
@@ -1369,9 +2052,89 @@ impl Palette {
     }
 
     /// All selectable themes, in display order. First entry is the default.
-    fn all() -> [Palette; 8] {
+    fn all() -> [Palette; 13] {
         const W: (u8, u8, u8) = (255, 255, 255);
         [
+            Palette::new(
+                "Echelon",
+                true,
+                (226, 232, 240),
+                (170, 182, 199),
+                (40, 46, 58),
+                (47, 55, 69),
+                (53, 62, 77),
+                (57, 68, 85),
+                (87, 105, 125),
+                (63, 101, 107),
+                (143, 188, 187),
+                (68, 84, 103),
+                (68, 81, 100),
+                (225, 242, 241),
+            ),
+            Palette::new(
+                "Forest",
+                true,
+                (227, 231, 228),
+                (167, 177, 171),
+                (37, 41, 40),
+                (45, 50, 48),
+                (53, 59, 56),
+                (58, 64, 61),
+                (81, 94, 86),
+                (69, 89, 77),
+                (161, 184, 165),
+                (70, 82, 74),
+                (60, 71, 64),
+                (235, 241, 236),
+            ),
+            Palette::new(
+                "Plum",
+                true,
+                (232, 229, 234),
+                (176, 170, 183),
+                (39, 39, 44),
+                (47, 47, 53),
+                (56, 55, 63),
+                (62, 60, 69),
+                (92, 86, 101),
+                (89, 76, 96),
+                (186, 166, 192),
+                (81, 72, 89),
+                (67, 62, 76),
+                (243, 237, 245),
+            ),
+            Palette::new(
+                "Sand",
+                false,
+                (61, 48, 32),
+                (128, 109, 82),
+                (247, 242, 231),
+                (237, 228, 209),
+                (255, 251, 242),
+                (241, 231, 209),
+                (211, 192, 160),
+                (152, 108, 48),
+                (128, 85, 32),
+                (231, 209, 173),
+                (247, 236, 216),
+                (255, 250, 237),
+            ),
+            Palette::new(
+                "Lavender",
+                false,
+                (51, 42, 72),
+                (124, 111, 147),
+                (246, 243, 251),
+                (235, 228, 245),
+                (255, 252, 255),
+                (236, 229, 246),
+                (211, 197, 229),
+                (130, 91, 176),
+                (105, 65, 150),
+                (222, 204, 242),
+                (242, 232, 252),
+                (255, 255, 255),
+            ),
             // --- Light themes ---
             Palette::new(
                 "Indigo",
@@ -1605,9 +2368,8 @@ fn apply_theme(ctx: &egui::Context, pal: Palette) {
 fn card_frame(pal: Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(pal.card)
-        .stroke(egui::Stroke::new(1.0, pal.hairline))
         .corner_radius(egui::CornerRadius::same(12))
-        .inner_margin(egui::Margin::same(16))
+        .inner_margin(egui::Margin::same(24))
 }
 
 /// Paints a small two-tone chip previewing a theme: its background on the left,
@@ -1659,7 +2421,8 @@ fn main() -> eframe::Result {
     let theme_name = load_theme(&theme_file);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 720.0])
+            .with_decorations(false)
+            .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([720.0, 480.0]),
         // Use the wgpu (Vulkan) backend: the glow/OpenGL path renders a black,
         // frozen window on hybrid Intel+NVIDIA (Optimus) setups under X11.
@@ -1706,6 +2469,364 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn person_picker_stays_open_for_filter_clicks_and_typing_then_selects_result() {
+        fn frame(
+            ctx: &egui::Context,
+            people: &[Person],
+            selected: &mut Option<String>,
+            query: &mut PersonPickerState,
+            events: Vec<egui::Event>,
+        ) -> (egui::Response, egui::FullOutput) {
+            let mut response = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    egui::CentralPanel::default().show_inside(root, |ui| {
+                        response = Some(person_picker(
+                            ui,
+                            "test_picker",
+                            people,
+                            &Default::default(),
+                            selected,
+                            query,
+                        ));
+                    });
+                },
+            );
+            (response.unwrap(), output)
+        }
+        fn button(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]
+        }
+        fn texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        texts(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("picker.ech"));
+        for name in ["José Piña", "Blair Smith", "Casey Brown"] {
+            app.new_name = name.into();
+            app.save_person();
+        }
+        let ctx = egui::Context::default();
+        let mut selected = None;
+        let mut query = PersonPickerState::default();
+        let (response, _) = frame(&ctx, &app.people, &mut selected, &mut query, vec![]);
+        let pos = response.rect.center();
+        frame(
+            &ctx,
+            &app.people,
+            &mut selected,
+            &mut query,
+            button(pos, true),
+        );
+        let (response, _) = frame(
+            &ctx,
+            &app.people,
+            &mut selected,
+            &mut query,
+            button(pos, false),
+        );
+        assert!(egui::ComboBox::is_open(&ctx, response.id));
+        frame(&ctx, &app.people, &mut selected, &mut query, vec![]);
+        assert!(
+            egui::ComboBox::is_open(&ctx, response.id),
+            "still open after idle frame"
+        );
+        let field = ctx
+            .read_response(response.id.with("filter"))
+            .unwrap()
+            .rect
+            .center();
+        frame(
+            &ctx,
+            &app.people,
+            &mut selected,
+            &mut query,
+            button(field, true),
+        );
+        frame(
+            &ctx,
+            &app.people,
+            &mut selected,
+            &mut query,
+            button(field, false),
+        );
+        assert!(
+            egui::ComboBox::is_open(&ctx, response.id),
+            "clicking the filter must not close the popup"
+        );
+        let (_, output) = frame(
+            &ctx,
+            &app.people,
+            &mut selected,
+            &mut query,
+            vec![egui::Event::Text("jose".into())],
+        );
+        assert_eq!(query.query, "jose");
+        assert!(egui::ComboBox::is_open(&ctx, response.id));
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            texts(&shape.shape, &mut labels);
+        }
+        assert!(labels.iter().any(|(text, _)| text == "1 matching people"));
+        assert!(!labels.iter().any(|(text, _)| text.contains("Blair Smith")));
+        let result = labels
+            .iter()
+            .find(|(text, _)| text.starts_with("José Piña ·"))
+            .unwrap()
+            .1;
+        frame(
+            &ctx,
+            &app.people,
+            &mut selected,
+            &mut query,
+            button(result, true),
+        );
+        frame(
+            &ctx,
+            &app.people,
+            &mut selected,
+            &mut query,
+            button(result, false),
+        );
+        assert_eq!(selected.as_deref(), Some(app.people[0].id.as_str()));
+        assert!(!egui::ComboBox::is_open(&ctx, response.id));
+    }
+
+    #[test]
+    fn spouse_suggestions_preselect_only_one_coparent_and_refresh_after_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("suggestions.ech"));
+        let mut ids = Vec::new();
+        for name in [
+            "Alex",
+            "Blair",
+            "Casey",
+            "Child One",
+            "Child Two",
+            "Unrelated",
+        ] {
+            app.new_name = name.into();
+            app.save_person();
+            ids.push(app.selected_id.clone().unwrap());
+        }
+        let (a, b, c, kid1, kid2) = (&ids[0], &ids[1], &ids[2], &ids[3], &ids[4]);
+        for kid in [kid1, kid2] {
+            app.selected_id = Some(kid.clone());
+            app.link_parent(a);
+            app.link_parent(b);
+        }
+        app.prepare_spouse_form(a);
+        assert_eq!(app.spouse_suggestions, vec![(b.clone(), 2)]);
+        assert_eq!(app.selected_spouse.as_ref(), Some(b));
+        // Preparing a suggestion never writes a marriage.
+        assert!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .load_marriages()
+                .unwrap()
+                .is_empty()
+        );
+        app.prepare_spouse_form(b);
+        assert_eq!(app.selected_spouse.as_ref(), Some(a));
+        app.prepare_spouse_form(kid1);
+        assert!(app.spouse_suggestions.is_empty());
+        assert!(app.selected_spouse.is_none());
+        app.prepare_spouse_form(a);
+        app.selected_id = Some(kid2.clone());
+        app.link_parent(c);
+        app.prepare_spouse_form(a);
+        assert_eq!(app.spouse_suggestions, vec![(b.clone(), 2), (c.clone(), 1)]);
+        assert!(app.selected_spouse.is_none());
+        // A user's choice survives subsequent repaints.
+        app.selected_spouse = Some(c.clone());
+        app.prepare_spouse_form(a);
+        assert_eq!(app.selected_spouse.as_ref(), Some(c));
+        app.link_spouse(b, a); // Reverse orientation is also excluded.
+        app.prepare_spouse_form(a);
+        assert_eq!(app.spouse_suggestions, vec![(c.clone(), 1)]);
+        assert_eq!(app.selected_spouse.as_ref(), Some(c));
+        app.pending_unlink = Some((c.clone(), kid2.clone()));
+        app.confirm_unlink();
+        app.prepare_spouse_form(a);
+        assert!(app.spouse_suggestions.is_empty());
+        assert!(app.selected_spouse.is_none());
+        // Reloaded family data produces the same suggestions without extra writes.
+        let mut reopened = EchelonApp::open(&dir.path().join("suggestions.ech"));
+        reopened.prepare_spouse_form(a);
+        assert!(reopened.spouse_suggestions.is_empty());
+        assert_eq!(reopened.marriages.len(), 1);
+    }
+
+    #[test]
+    fn gui_spouses_survive_reopen_export_and_only_unlink_after_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("couple.ech");
+        let mut app = EchelonApp::open(&path);
+        app.new_name = "Alex One".into();
+        app.save_person();
+        let a = app.selected_id.clone().unwrap();
+        app.new_name = "Blair Two".into();
+        app.save_person();
+        let b = app.selected_id.clone().unwrap();
+        app.marriage_date = "2000".into();
+        app.marriage_place = "Phoenix".into();
+        app.link_spouse(&a, &b);
+        assert_eq!(app.marriages.len(), 1);
+        assert!(app.links.is_empty());
+        app.link_spouse(&b, &a);
+        assert_eq!(app.marriages.len(), 1);
+        let mut reopened = EchelonApp::open(&path);
+        assert_eq!(reopened.marriages[0].person, a);
+        assert_eq!(reopened.marriages[0].partner.as_deref(), Some(b.as_str()));
+        assert_eq!(reopened.marriages[0].date.as_deref(), Some("2000"));
+        let exported = dir.path().join("couple.ged");
+        reopened.export_gedcom_file(&exported).unwrap();
+        let parsed = echelon::gedcom::parse(&std::fs::read_to_string(&exported).unwrap()).unwrap();
+        assert_eq!(parsed.marriages.len(), 1);
+        reopened.confirm_marriage_unlink();
+        assert_eq!(reopened.marriages.len(), 1);
+        reopened.pending_marriage_unlink = Some(reopened.marriages[0].id.clone());
+        reopened.confirm_marriage_unlink();
+        assert!(reopened.marriages.is_empty());
+        assert_eq!(reopened.people.len(), 2);
+        assert!(EchelonApp::open(&path).marriages.is_empty());
+        reopened.import_gedcom_file(&exported).unwrap();
+        assert_eq!(reopened.marriages.len(), 1);
+        reopened
+            .switch_database(&dir.path().join("other.ech"), true)
+            .unwrap();
+        assert!(reopened.marriages.is_empty());
+    }
+
+    #[test]
+    fn cached_search_refreshes_after_profile_family_alias_and_database_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("first.ech"));
+        app.new_name = "Parent".into();
+        app.save_person();
+        let parent = app.selected_id.clone().unwrap();
+        app.new_name = "Child".into();
+        app.save_person();
+        let child = app.selected_id.clone().unwrap();
+        app.query = "Parent".into();
+        app.refresh_search();
+        assert_eq!(app.search_cache.as_ref().unwrap().1.len(), 1);
+        app.link_parent(&parent);
+        assert!(app.search_cache.is_none());
+        app.refresh_search();
+        assert_eq!(app.search_cache.as_ref().unwrap().1.len(), 2);
+        app.selected_id = Some(parent.clone());
+        app.begin_edit();
+        app.edit_name = "Renamed".into();
+        app.save_edit();
+        app.refresh_search();
+        assert!(app.search_cache.as_ref().unwrap().1.is_empty());
+        app.new_alias = "Parent".into();
+        app.save_alias();
+        app.refresh_search();
+        assert_eq!(app.search_cache.as_ref().unwrap().1.len(), 2);
+        app.remove_alias("Parent");
+        app.refresh_search();
+        assert!(app.search_cache.as_ref().unwrap().1.is_empty());
+        app.query = "Renamed".into();
+        app.refresh_search();
+        app.pending_unlink = Some((parent.clone(), child));
+        app.confirm_unlink();
+        app.refresh_search();
+        assert_eq!(app.search_cache.as_ref().unwrap().1.len(), 1);
+        app.tree_cache = Some((
+            parent.clone(),
+            echelon::tree::layout(&app.links, &parent, 4, 4),
+        ));
+        app.pending_delete = Some(parent);
+        app.confirm_delete();
+        assert!(app.tree_cache.is_none());
+        app.refresh_search();
+        assert!(app.search_cache.as_ref().unwrap().1.is_empty());
+        app.query.clear();
+        app.refresh_search();
+        assert_eq!(app.search_cache.as_ref().unwrap().1.len(), 1);
+        app.switch_database(&dir.path().join("second.ech"), true)
+            .unwrap();
+        app.refresh_search();
+        assert!(app.search_cache.as_ref().unwrap().1.is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual release performance measurement"]
+    fn benchmark_repeated_search_frames() {
+        use std::{hint::black_box, time::Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("bench.ech"));
+        app.people = (0..10_000)
+            .map(|i| Person {
+                id: format!("I{i}"),
+                name: format!("Person {i} Huffaker"),
+                aliases: vec![format!("Alias {i}")],
+                sex: Some("Male".into()),
+                birth_date: Some("1900".into()),
+                birth_place: Some("Phoenix Arizona".into()),
+                death_date: None,
+                death_place: None,
+            })
+            .collect();
+        app.links = (1..10_000)
+            .map(|i| (format!("I{}", (i - 1) / 2), format!("I{i}")))
+            .collect();
+        app.query = "Huffaker 1900".into();
+        let start = Instant::now();
+        for _ in 0..100 {
+            black_box(search_with_family(
+                black_box(&app.people),
+                &app.links,
+                &app.query,
+            ));
+        }
+        let uncached = start.elapsed();
+        let start = Instant::now();
+        app.refresh_search();
+        let first = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..100 {
+            app.refresh_search();
+            black_box(&app.search_cache);
+        }
+        let cached = start.elapsed();
+        assert_eq!(app.search_cache.as_ref().unwrap().1.len(), 10_000);
+        eprintln!(
+            "10,000 people / 9,999 links: 100 uncached searches {uncached:?}; first cached search {first:?}; 100 unchanged refreshes {cached:?}"
+        );
+    }
 
     #[test]
     fn theme_choice_survives_restart_setting() {

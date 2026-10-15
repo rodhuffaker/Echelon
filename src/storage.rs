@@ -263,6 +263,19 @@ impl Store {
                 }
             }
         }
+        for marriage in &tree.marriages {
+            if let (Some(&person), Some(&partner)) = (
+                id_of.get(marriage.first.as_str()),
+                id_of.get(marriage.second.as_str()),
+            ) {
+                if person != partner {
+                    tx.execute(
+                        "INSERT INTO event(kind, person_id, partner_id, date, place) VALUES ('Marriage', ?1, ?2, ?3, ?4)",
+                        params![person, partner, clean_optional(marriage.date.as_deref()), clean_optional(marriage.place.as_deref())],
+                    )?;
+                }
+            }
+        }
         tx.commit()?;
         Ok(tree.people.len())
     }
@@ -390,6 +403,47 @@ impl Store {
         let mut stmt = self.connection.prepare(sql)?;
         stmt.query_map([id], |row| Ok(format!("I{}", row.get::<_, i64>(0)?)))?
             .collect()
+    }
+
+    /// A marriage is one shared event, visible from either spouse's profile.
+    pub fn link_spouses(
+        &mut self,
+        person: &str,
+        spouse: &str,
+        date: Option<&str>,
+        place: Option<&str>,
+    ) -> rusqlite::Result<Event> {
+        let first = parse_id(person)?;
+        let second = parse_id(spouse)?;
+        if first == second {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "Choose a different person as spouse".into(),
+            ));
+        }
+        let exists: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM event WHERE lower(trim(kind)) IN ('marriage', 'marr')
+             AND ((person_id = ?1 AND partner_id = ?2) OR (person_id = ?2 AND partner_id = ?1)))",
+            params![first, second],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "These people are already linked as spouses".into(),
+            ));
+        }
+        self.add_event("Marriage", person, Some(spouse), date, place, None)
+    }
+
+    pub fn load_marriages(&self) -> rusqlite::Result<Vec<Event>> {
+        Ok(self
+            .load_events()?
+            .into_iter()
+            .filter(|event| {
+                event.partner.is_some()
+                    && (event.kind.trim().eq_ignore_ascii_case("marriage")
+                        || event.kind.trim().eq_ignore_ascii_case("marr"))
+            })
+            .collect())
     }
 
     pub fn add_source(&mut self, title: &str, detail: Option<&str>) -> rusqlite::Result<Source> {

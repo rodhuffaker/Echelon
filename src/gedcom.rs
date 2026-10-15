@@ -1,5 +1,5 @@
 //! Minimal GEDCOM 5.5.1 reader: enough to import people and parent/child
-//! links into an Echelon database. Not a full GEDCOM implementation — we read
+//! links and spouse relationships into an Echelon database. Not a full GEDCOM implementation — we read
 //! INDI name/sex/birth/death and FAM husband/wife/child relationships, and
 //! ignore everything else (sources, notes, events we don't model yet).
 
@@ -16,11 +16,20 @@ pub struct GedcomPerson {
     pub death_place: Option<String>,
 }
 
-/// The parsed tree: people plus `(parent_xref, child_xref)` links.
+/// The parsed tree: people, `(parent_xref, child_xref)` links, and marriages.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct GedcomTree {
     pub people: Vec<GedcomPerson>,
     pub links: Vec<(String, String)>,
+    pub marriages: Vec<GedcomMarriage>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GedcomMarriage {
+    pub first: String,
+    pub second: String,
+    pub date: Option<String>,
+    pub place: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -99,6 +108,11 @@ enum Event {
 pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
     let mut people: Vec<GedcomPerson> = Vec::new();
     let mut links: Vec<(String, String)> = Vec::new();
+    let mut marriages = Vec::new();
+    let mut marriage_date = None;
+    let mut marriage_place = None;
+    let mut in_marriage = false;
+    let mut in_family = false;
 
     // Current record state.
     let mut cur_person: Option<usize> = None;
@@ -109,7 +123,20 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
 
     let flush_family = |parents: &mut Vec<String>,
                         children: &mut Vec<String>,
-                        links: &mut Vec<(String, String)>| {
+                        links: &mut Vec<(String, String)>,
+                        marriages: &mut Vec<GedcomMarriage>,
+                        date: &mut Option<String>,
+                        place: &mut Option<String>| {
+        if parents.len() == 2 && parents[0] != parents[1] {
+            marriages.push(GedcomMarriage {
+                first: parents[0].clone(),
+                second: parents[1].clone(),
+                date: date.take(),
+                place: place.take(),
+            });
+        }
+        *date = None;
+        *place = None;
         for parent in parents.iter() {
             for child in children.iter() {
                 links.push((parent.clone(), child.clone()));
@@ -126,7 +153,16 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
 
         if line.level == 0 {
             // A new top-level record ends the previous person/family.
-            flush_family(&mut fam_parents, &mut fam_children, &mut links);
+            flush_family(
+                &mut fam_parents,
+                &mut fam_children,
+                &mut links,
+                &mut marriages,
+                &mut marriage_date,
+                &mut marriage_place,
+            );
+            in_family = line.tag == "FAM";
+            in_marriage = false;
             cur_person = None;
             event = Event::None;
             match line.tag {
@@ -180,8 +216,20 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                 },
                 _ => {}
             }
-        } else if line.level == 1 {
-            // Inside a FAM record.
+        } else if in_family {
+            if line.level == 1 {
+                in_marriage = line.tag == "MARR";
+            }
+            if in_marriage && line.level == 2 {
+                match line.tag {
+                    "DATE" => marriage_date = line.value.map(str::to_owned),
+                    "PLAC" => marriage_place = line.value.map(str::to_owned),
+                    _ => {}
+                }
+            }
+            if line.level != 1 {
+                continue;
+            }
             match line.tag {
                 "HUSB" | "WIFE" => {
                     if let Some(xref) = line.xref.or(line.value.map(|v| v.trim_matches('@'))) {
@@ -197,12 +245,23 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
             }
         }
     }
-    flush_family(&mut fam_parents, &mut fam_children, &mut links);
+    flush_family(
+        &mut fam_parents,
+        &mut fam_children,
+        &mut links,
+        &mut marriages,
+        &mut marriage_date,
+        &mut marriage_place,
+    );
 
     if people.is_empty() {
         return Err(GedcomError::NoPeople);
     }
-    Ok(GedcomTree { people, links })
+    Ok(GedcomTree {
+        people,
+        links,
+        marriages,
+    })
 }
 
 /// Format a display name back into a GEDCOM NAME value, wrapping the last
@@ -239,9 +298,18 @@ fn gedcom_sex(value: &str) -> Option<String> {
 /// Families are synthesized by grouping each child under the exact set of its
 /// parents; within a family, a male parent becomes HUSB and a female WIFE, with
 /// unknown-sex parents filling whichever slot is free. FAMC/FAMS pointers are
-/// emitted so external tools link individuals to their families. Echelon has no
-/// marriage model, so childless couples cannot be represented and are omitted.
+/// emitted so external tools link individuals to their families. Use
+/// `write_with_marriages` to also include explicitly recorded spouse relationships.
 pub fn write(people: &[crate::Person], links: &[(String, String)]) -> String {
+    write_with_marriages(people, links, &[])
+}
+
+/// Include explicitly recorded marriages, including couples without children.
+pub fn write_with_marriages(
+    people: &[crate::Person],
+    links: &[(String, String)],
+    marriages: &[crate::Event],
+) -> String {
     use std::collections::BTreeMap;
 
     let sex_of: std::collections::HashMap<&str, &str> = people
@@ -266,6 +334,23 @@ pub fn write(people: &[crate::Person], links: &[(String, String)]) -> String {
         key.sort_unstable();
         key.dedup();
         families.entry(key).or_default().push(child);
+    }
+
+    let mut marriage_of: BTreeMap<Vec<&str>, &crate::Event> = BTreeMap::new();
+    for marriage in marriages {
+        let Some(partner) = marriage.partner.as_deref() else {
+            continue;
+        };
+        if !valid_ids.contains(marriage.person.as_str())
+            || !valid_ids.contains(partner)
+            || partner == marriage.person
+        {
+            continue;
+        }
+        let mut key = vec![marriage.person.as_str(), partner];
+        key.sort_unstable();
+        families.entry(key.clone()).or_default();
+        marriage_of.entry(key).or_insert(marriage);
     }
 
     // Assign stable family ids and record each person's FAMS/FAMC memberships.
@@ -341,6 +426,13 @@ pub fn write(people: &[crate::Person], links: &[(String, String)]) -> String {
         }
         if let Some(w) = wife {
             out.push_str(&format!("1 WIFE @{w}@\n"));
+        }
+        if let Some(marriage) = marriage_of.get(parents) {
+            if marriage.date.is_none() && marriage.place.is_none() {
+                out.push_str("1 MARR Y\n");
+            } else {
+                write_event(&mut out, "MARR", &marriage.date, &marriage.place);
+            }
         }
         for child in children {
             out.push_str(&format!("1 CHIL @{child}@\n"));

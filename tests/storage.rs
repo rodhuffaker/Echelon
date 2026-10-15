@@ -484,3 +484,85 @@ fn import_gedcom_is_additive_and_assigns_fresh_ids() {
     let new = people.iter().find(|p| p.name == "New Person").unwrap();
     assert_eq!(new.id, "I2");
 }
+
+#[test]
+fn spouse_links_persist_reject_invalid_pairs_and_unlink_without_affecting_family() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("marriages.ech");
+    let mut store = Store::open(&path).unwrap();
+    let a = store.add_person("Alex", None).unwrap();
+    let b = store.add_person("Blair", None).unwrap();
+    let c = store.add_person("Casey", None).unwrap();
+    store.add_parent(&a.id, &c.id).unwrap();
+    let marriage = store
+        .link_spouses(&a.id, &b.id, Some(" 12 OCT 2000 "), Some(" Phoenix "))
+        .unwrap();
+    assert!(store.link_spouses(&b.id, &a.id, None, None).is_err());
+    assert!(store.link_spouses(&a.id, &a.id, None, None).is_err());
+    assert!(store.link_spouses(&a.id, "I9999", None, None).is_err());
+    // Different spouses are supported; no child links are inferred from marriage.
+    store.link_spouses(&a.id, &c.id, None, None).unwrap();
+    assert_eq!(
+        store.all_links().unwrap(),
+        vec![(a.id.clone(), c.id.clone())]
+    );
+    drop(store);
+    let mut store = Store::open_existing(&path).unwrap();
+    let marriages = store.load_marriages().unwrap();
+    assert_eq!(marriages.len(), 2);
+    assert_eq!(marriages[0].date.as_deref(), Some("12 OCT 2000"));
+    assert_eq!(marriages[0].place.as_deref(), Some("Phoenix"));
+    store.delete_event(&marriage.id).unwrap();
+    assert_eq!(store.load_people().unwrap().len(), 3);
+    assert_eq!(store.load_marriages().unwrap().len(), 1);
+    assert_eq!(store.all_links().unwrap().len(), 1);
+    store.delete_person(&c.id).unwrap();
+    assert!(store.load_marriages().unwrap().is_empty());
+}
+
+#[test]
+fn marriage_gedcom_round_trip_keeps_childless_couples_dates_and_shared_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut original = Store::open(&dir.path().join("original.ech")).unwrap();
+    let a = original.add_person("Alex One", None).unwrap();
+    let b = original.add_person("Blair Two", None).unwrap();
+    let c = original.add_person("Casey Three", None).unwrap();
+    let d = original.add_person("Drew Four", None).unwrap();
+    original
+        .link_spouses(&a.id, &b.id, Some("2000"), Some("Phoenix"))
+        .unwrap();
+    original.link_spouses(&b.id, &c.id, None, None).unwrap();
+    original.add_parent(&a.id, &d.id).unwrap();
+    original.add_parent(&b.id, &d.id).unwrap();
+    let text = echelon::gedcom::write_with_marriages(
+        &original.load_people().unwrap(),
+        &original.all_links().unwrap(),
+        &original.load_marriages().unwrap(),
+    );
+    assert_eq!(text.matches(" FAM\n").count(), 2);
+    let parsed = echelon::gedcom::parse(&text).unwrap();
+    assert_eq!(parsed.marriages.len(), 2);
+    assert_eq!(parsed.links.len(), 2);
+    let mut imported = Store::open(&dir.path().join("imported.ech")).unwrap();
+    imported.add_person("Existing person", None).unwrap();
+    imported.import_gedcom(&parsed).unwrap();
+    let people = imported.load_people().unwrap();
+    let marriages = imported.load_marriages().unwrap();
+    assert_eq!(marriages.len(), 2);
+    let dated = marriages.iter().find(|m| m.date.is_some()).unwrap();
+    assert_eq!(dated.date.as_deref(), Some("2000"));
+    assert_eq!(dated.place.as_deref(), Some("Phoenix"));
+    assert_eq!(
+        people.iter().find(|p| p.id == dated.person).unwrap().name,
+        "Alex One"
+    );
+    assert_eq!(
+        people
+            .iter()
+            .find(|p| Some(p.id.as_str()) == dated.partner.as_deref())
+            .unwrap()
+            .name,
+        "Blair Two"
+    );
+    assert_eq!(imported.all_links().unwrap().len(), 2);
+}

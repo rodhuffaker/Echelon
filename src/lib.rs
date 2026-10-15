@@ -45,6 +45,10 @@ pub struct SearchResult<'a> {
 }
 
 fn normalize(text: &str) -> String {
+    // ASCII needs no Unicode decomposition or combining-mark filtering.
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     text.nfkd()
         .filter(|c| !is_combining_mark(*c))
         .flat_map(char::to_lowercase)
@@ -52,13 +56,11 @@ fn normalize(text: &str) -> String {
 }
 
 fn token_match(haystack: &str, terms: &[&str]) -> bool {
-    let words: Vec<&str> = haystack
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    terms
-        .iter()
-        .all(|term| words.iter().any(|word| word.starts_with(term)))
+    terms.iter().all(|term| {
+        haystack
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| !word.is_empty() && word.starts_with(term))
+    })
 }
 
 /// Match every query term across fields, then rank and explain the strongest hits.
@@ -72,6 +74,11 @@ pub fn search_with_family<'a>(
     links: &[(String, String)],
     query: &str,
 ) -> Vec<SearchResult<'a>> {
+    let query = normalize(query.trim());
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
     let by_id: std::collections::HashMap<&str, &Person> =
         people.iter().map(|p| (p.id.as_str(), p)).collect();
     let mut family: std::collections::HashMap<&str, Vec<(&'static str, String, u16)>> =
@@ -103,11 +110,6 @@ pub fn search_with_family<'a>(
                     .push(("child", normalize(alias), 24));
             }
         }
-    }
-    let query = normalize(query.trim());
-    let terms: Vec<&str> = query.split_whitespace().collect();
-    if terms.is_empty() {
-        return Vec::new();
     }
     let mut results: Vec<_> = people
         .iter()
