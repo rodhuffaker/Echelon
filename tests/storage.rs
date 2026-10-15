@@ -1,4 +1,4 @@
-use genealogy_next::storage::Store;
+use echelon::storage::Store;
 
 #[test]
 fn opening_existing_rejects_missing_or_unrelated_database_without_creating_tables() {
@@ -57,10 +57,7 @@ fn aliases_are_searchable_after_reopen_and_removable() {
     let mut store = Store::open(&path).unwrap();
     let people = store.load_people().unwrap();
     assert_eq!(people[0].aliases, vec!["Pepe Muñoz"]);
-    assert_eq!(
-        genealogy_next::search(&people, "pepe")[0].person.id,
-        person.id
-    );
+    assert_eq!(echelon::search(&people, "pepe")[0].person.id, person.id);
     store.remove_alias(&person.id, "Pepe Muñoz").unwrap();
     assert!(store.load_people().unwrap()[0].aliases.is_empty());
 }

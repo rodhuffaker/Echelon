@@ -7,7 +7,7 @@ pub struct Store {
 }
 
 impl Store {
-    /// Open only a recognizable Origin database; never create one by typo.
+    /// Open only a recognizable Echelon database; never create one by typo.
     pub fn open_existing(path: &Path) -> rusqlite::Result<Self> {
         if !path.is_file() {
             return Err(rusqlite::Error::InvalidPath(path.to_path_buf()));
@@ -330,5 +330,5 @@ pub fn default_database_path() -> Result<PathBuf, &'static str> {
     let root = PathBuf::from(root);
     #[cfg(target_os = "macos")]
     let root = root.join("Library/Application Support");
-    Ok(root.join("Origin").join("origin.db"))
+    Ok(root.join("Echelon").join("family.ech"))
 }

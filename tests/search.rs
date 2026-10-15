@@ -1,4 +1,4 @@
-use genealogy_next::{Person, search, search_with_family};
+use echelon::{Person, search, search_with_family};
 
 fn people() -> Vec<Person> {
     vec![

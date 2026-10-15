@@ -1,11 +1,11 @@
-use eframe::egui;
-use genealogy_next::{
+use echelon::{
     Person, search_with_family,
     storage::{Store, default_database_path},
 };
+use eframe::egui;
 use std::path::Path;
 
-struct OriginApp {
+struct EchelonApp {
     store: Option<Store>,
     people: Vec<Person>,
     links: Vec<(String, String)>,
@@ -36,7 +36,7 @@ struct OriginApp {
     pending_switch: Option<(std::path::PathBuf, bool)>,
 }
 
-impl OriginApp {
+impl EchelonApp {
     fn open(path: &Path) -> Self {
         let (store, people, links, notice) = match Store::open(path).and_then(|store| {
             let people = store.load_people()?;
@@ -327,7 +327,7 @@ impl OriginApp {
         }
         let mut open = true;
         let mut confirmed = false;
-        egui::Window::new("Choose an Origin database")
+        egui::Window::new("Choose an Echelon database")
             .open(&mut open)
             .default_size([620.0, 520.0])
             .show(ctx, |ui| {
@@ -342,7 +342,7 @@ impl OriginApp {
                 match std::fs::read_dir(&self.picker_dir) {
                     Ok(entries) => {
                         let mut items: Vec<_> = entries.filter_map(Result::ok)
-                            .filter(|entry| entry.path().is_dir() || entry.path().extension().is_some_and(|ext| ext == "db" || ext == "sqlite"))
+                            .filter(|entry| entry.path().is_dir() || entry.path().extension().is_some_and(|ext| ext == "ech" || ext == "db" || ext == "sqlite"))
                             .take(250).collect();
                         items.sort_by_key(|entry| (!entry.path().is_dir(), entry.file_name()));
                         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
@@ -366,10 +366,10 @@ impl OriginApp {
                     if ui.button("Create…").clicked() {
                         let name = Path::new(&self.picker_new_name);
                         if name.components().count() == 1 && name.file_name().is_some()
-                            && name.extension().is_some_and(|ext| ext == "db" || ext == "sqlite") {
+                            && name.extension().is_some_and(|ext| ext == "ech") {
                             self.pending_switch = Some((self.picker_dir.join(name), true));
                         } else {
-                            self.notice = "Use a filename ending in .db or .sqlite (no folder separators).".into();
+                            self.notice = "Use a filename ending in .ech (no folder separators).".into();
                         }
                     }
                 });
@@ -411,7 +411,7 @@ impl OriginApp {
     }
 }
 
-impl eframe::App for OriginApp {
+impl eframe::App for EchelonApp {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let pal = Palette::by_name(&self.theme_name);
         let mut theme_changed = false;
@@ -425,7 +425,7 @@ impl eframe::App for OriginApp {
             .show_inside(root, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Origin")
+                        egui::RichText::new("Echelon")
                             .size(30.0)
                             .strong()
                             .color(pal.accent_deep),
@@ -810,7 +810,7 @@ fn load_last_database(settings: &Path) -> std::io::Result<Option<std::path::Path
     }
 }
 
-/// Named color themes for Origin. A gallery of modern light and dark palettes,
+/// Named color themes for Echelon. A gallery of modern light and dark palettes,
 /// selectable at runtime; the choice persists across restarts.
 #[derive(Clone, Copy)]
 struct Palette {
@@ -1166,11 +1166,11 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Origin — Genealogy",
+        "Echelon — Genealogy",
         options,
         Box::new(move |cc| {
             apply_theme(&cc.egui_ctx, Palette::by_name(&theme_name));
-            let mut app = OriginApp::open(&path);
+            let mut app = EchelonApp::open(&path);
             app.settings_path = Some(settings.clone());
             app.theme_path = Some(theme_file.clone());
             app.theme_name = theme_name.clone();
@@ -1233,8 +1233,8 @@ mod tests {
     #[test]
     fn gui_delete_person_removes_from_model_and_links() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("origin.db");
-        let mut app = OriginApp::open(&path);
+        let path = dir.path().join("tree.ech");
+        let mut app = EchelonApp::open(&path);
         app.new_name = "Parent".into();
         app.save_person();
         let parent = app.selected_id.clone().unwrap();
@@ -1249,7 +1249,7 @@ mod tests {
         assert!(app.links.is_empty());
         assert_eq!(app.selected_id, None);
         // Survives reopen: only the parent remains, with no dangling links.
-        let reopened = OriginApp::open(&path);
+        let reopened = EchelonApp::open(&path);
         assert_eq!(reopened.people.len(), 1);
         assert_eq!(reopened.people[0].id, parent);
         assert!(reopened.links.is_empty());
@@ -1258,23 +1258,23 @@ mod tests {
     #[test]
     fn gui_add_person_records_sex_at_creation() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("origin.db");
-        let mut app = OriginApp::open(&path);
+        let path = dir.path().join("tree.ech");
+        let mut app = EchelonApp::open(&path);
         app.new_name = "Ada".into();
         app.new_sex = "Female".into();
         app.save_person();
         assert_eq!(app.people[0].sex.as_deref(), Some("Female"));
         // The add form resets after saving.
         assert!(app.new_sex.is_empty());
-        let reopened = OriginApp::open(&path);
+        let reopened = EchelonApp::open(&path);
         assert_eq!(reopened.people[0].sex.as_deref(), Some("Female"));
     }
 
     #[test]
     fn gui_family_cache_tracks_links_without_db_queries() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("origin.db");
-        let mut app = OriginApp::open(&path);
+        let path = dir.path().join("tree.ech");
+        let mut app = EchelonApp::open(&path);
         app.new_name = "Parent".into();
         app.save_person();
         let parent = app.selected_id.clone().unwrap();
@@ -1306,7 +1306,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first.db");
         let second = dir.path().join("second.db");
-        let mut app = OriginApp::open(&first);
+        let mut app = EchelonApp::open(&first);
         app.new_name = "Ada".into();
         app.save_person();
         assert!(
@@ -1321,21 +1321,21 @@ mod tests {
         app.switch_database(&first, false).unwrap();
         assert_eq!(app.people.len(), 1);
         assert_eq!(app.people[0].name, "Ada");
-        assert_eq!(OriginApp::open(&second).people[0].name, "Byron");
+        assert_eq!(EchelonApp::open(&second).people[0].name, "Byron");
     }
 
     #[test]
     fn gui_search_uses_saved_family_links_after_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("origin.db");
-        let mut app = OriginApp::open(&path);
+        let path = dir.path().join("tree.ech");
+        let mut app = EchelonApp::open(&path);
         app.new_name = "Robert".into();
         app.save_person();
         let parent = app.selected_id.clone().unwrap();
         app.new_name = "Rodney".into();
         app.save_person();
         app.link_parent(&parent);
-        let reopened = OriginApp::open(&path);
+        let reopened = EchelonApp::open(&path);
         let results = search_with_family(&reopened.people, &reopened.links, "rodney robert");
         assert!(
             results
@@ -1347,13 +1347,13 @@ mod tests {
     #[test]
     fn gui_alias_is_searchable_after_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("origin.db");
-        let mut app = OriginApp::open(&path);
+        let path = dir.path().join("tree.ech");
+        let mut app = EchelonApp::open(&path);
         app.new_name = "José Muñoz".into();
         app.save_person();
         app.new_alias = "Pepe".into();
         app.save_alias();
-        let reopened = OriginApp::open(&path);
+        let reopened = EchelonApp::open(&path);
         assert_eq!(
             search_with_family(&reopened.people, &[], "pepe")[0].reason,
             "alias"
@@ -1364,8 +1364,8 @@ mod tests {
     #[test]
     fn gui_edit_updates_saved_profile() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("origin.db");
-        let mut app = OriginApp::open(&path);
+        let path = dir.path().join("tree.ech");
+        let mut app = EchelonApp::open(&path);
         app.new_name = "Ada".into();
         app.save_person();
         app.begin_edit();
@@ -1376,7 +1376,7 @@ mod tests {
         app.edit_death_date = "27 NOV 1852".into();
         app.edit_death_place = "Marylebone".into();
         app.save_edit();
-        let reopened = OriginApp::open(&path);
+        let reopened = EchelonApp::open(&path);
         assert_eq!(reopened.people[0].name, "Ada Lovelace");
         assert_eq!(reopened.people[0].sex.as_deref(), Some("Female"));
         assert_eq!(reopened.people[0].birth_place.as_deref(), Some("London"));
@@ -1397,8 +1397,8 @@ mod tests {
     #[test]
     fn gui_unlink_requires_explicit_confirmation() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("origin.db");
-        let mut app = OriginApp::open(&path);
+        let path = dir.path().join("tree.ech");
+        let mut app = EchelonApp::open(&path);
         app.new_name = "Parent".into();
         app.save_person();
         let parent = app.selected_id.clone().unwrap();
@@ -1412,7 +1412,7 @@ mod tests {
         );
         app.confirm_unlink();
         assert!(
-            OriginApp::open(&path)
+            EchelonApp::open(&path)
                 .store
                 .unwrap()
                 .parents_of("I2")
@@ -1424,15 +1424,15 @@ mod tests {
     #[test]
     fn gui_parent_link_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("origin.db");
-        let mut app = OriginApp::open(&path);
+        let path = dir.path().join("tree.ech");
+        let mut app = EchelonApp::open(&path);
         app.new_name = "Ada".into();
         app.save_person();
         let parent = app.selected_id.clone().unwrap();
         app.new_name = "Byron".into();
         app.save_person();
         app.link_parent(&parent);
-        let reopened = OriginApp::open(&path);
+        let reopened = EchelonApp::open(&path);
         assert_eq!(
             reopened.store.unwrap().parents_of("I2").unwrap(),
             vec![parent]
@@ -1442,12 +1442,12 @@ mod tests {
     #[test]
     fn gui_add_person_persists_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("origin.db");
-        let mut app = OriginApp::open(&path);
+        let path = dir.path().join("tree.ech");
+        let mut app = EchelonApp::open(&path);
         app.new_name = "Ada Lovelace".into();
         app.save_person();
         assert_eq!(app.people.len(), 1);
-        let reopened = OriginApp::open(&path);
+        let reopened = EchelonApp::open(&path);
         assert_eq!(reopened.people[0].name, "Ada Lovelace");
     }
 }
