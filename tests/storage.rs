@@ -325,3 +325,65 @@ fn invalid_person_is_not_saved() {
     assert!(store.add_person("  ", None).is_err());
     assert!(store.load_people().unwrap().is_empty());
 }
+
+#[test]
+fn import_gedcom_creates_people_aliases_and_links() {
+    use echelon::gedcom;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("import.ech");
+    let mut store = Store::open(&path).unwrap();
+    let text = "\
+0 HEAD
+0 @I1@ INDI
+1 NAME John /Smith/
+1 SEX M
+1 BIRT
+2 DATE 1900
+2 PLAC London
+0 @I2@ INDI
+1 NAME Mary /Jones/
+1 NAME Mary /Smith/
+0 @I3@ INDI
+1 NAME Baby /Smith/
+0 @F1@ FAM
+1 HUSB @I1@
+1 WIFE @I2@
+1 CHIL @I3@
+0 TRLR
+";
+    let tree = gedcom::parse(text).unwrap();
+    let count = store.import_gedcom(&tree).unwrap();
+    assert_eq!(count, 3);
+
+    let people = store.load_people().unwrap();
+    assert_eq!(people.len(), 3);
+    let john = people.iter().find(|p| p.name == "John Smith").unwrap();
+    assert_eq!(john.sex.as_deref(), Some("M"));
+    assert_eq!(john.birth_date.as_deref(), Some("1900"));
+    assert_eq!(john.birth_place.as_deref(), Some("London"));
+    let mary = people.iter().find(|p| p.name == "Mary Jones").unwrap();
+    assert_eq!(mary.aliases, vec!["Mary Smith".to_string()]);
+
+    let baby = people.iter().find(|p| p.name == "Baby Smith").unwrap();
+    let parents = store.parents_of(&baby.id).unwrap();
+    assert_eq!(parents.len(), 2);
+    assert!(parents.contains(&john.id));
+    assert!(parents.contains(&mary.id));
+}
+
+#[test]
+fn import_gedcom_is_additive_and_assigns_fresh_ids() {
+    use echelon::gedcom;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("import2.ech");
+    let mut store = Store::open(&path).unwrap();
+    store.add_person("Existing Person", None).unwrap();
+    let text = "0 HEAD\n0 @I1@ INDI\n1 NAME New /Person/\n0 TRLR\n";
+    let tree = gedcom::parse(text).unwrap();
+    store.import_gedcom(&tree).unwrap();
+    let people = store.load_people().unwrap();
+    assert_eq!(people.len(), 2);
+    // Fresh id assigned, GEDCOM xref I1 did not collide with existing I1.
+    let new = people.iter().find(|p| p.name == "New Person").unwrap();
+    assert_eq!(new.id, "I2");
+}

@@ -34,6 +34,9 @@ struct EchelonApp {
     picker_dir: std::path::PathBuf,
     picker_new_name: String,
     pending_switch: Option<(std::path::PathBuf, bool)>,
+    pending_import: Option<std::path::PathBuf>,
+    export_name: String,
+    show_tree: bool,
 }
 
 impl EchelonApp {
@@ -83,6 +86,9 @@ impl EchelonApp {
                 .to_path_buf(),
             picker_new_name: String::new(),
             pending_switch: None,
+            pending_import: None,
+            export_name: "echelon-export.ged".to_owned(),
+            show_tree: false,
         }
     }
 
@@ -321,12 +327,217 @@ impl EchelonApp {
         self.notice = format!("Opened database: {} people.", self.people.len());
         Ok(())
     }
+
+    /// Read a GEDCOM file and import its people/links into the current database,
+    /// then refresh the in-memory people and link cache. Additive: existing
+    /// records are untouched.
+    fn import_gedcom_file(&mut self, path: &Path) -> Result<(), String> {
+        let Some(store) = self.store.as_mut() else {
+            return Err("No database is open to import into.".into());
+        };
+        let text =
+            std::fs::read_to_string(path).map_err(|error| format!("Cannot read file: {error}"))?;
+        let tree = echelon::gedcom::parse(&text)
+            .map_err(|error| format!("Not a usable GEDCOM: {error}"))?;
+        let count = store
+            .import_gedcom(&tree)
+            .map_err(|error| format!("Import failed (nothing changed): {error}"))?;
+        self.people = store
+            .load_people()
+            .map_err(|error| format!("Imported, but reload failed: {error}"))?;
+        self.links = store
+            .all_links()
+            .map_err(|error| format!("Imported, but reload failed: {error}"))?;
+        self.query.clear();
+        self.selected_id = None;
+        self.selected_parent = None;
+        self.editing_id = None;
+        self.notice = format!(
+            "Imported {count} people from {}. Database now holds {} people.",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            self.people.len()
+        );
+        Ok(())
+    }
+
+    /// Write the current in-memory people and links out as a GEDCOM file.
+    fn export_gedcom_file(&mut self, path: &Path) -> Result<(), String> {
+        let text = echelon::gedcom::write(&self.people, &self.links);
+        std::fs::write(path, text).map_err(|error| format!("Cannot write file: {error}"))?;
+        self.notice = format!(
+            "Exported {} people to {}.",
+            self.people.len(),
+            path.display()
+        );
+        Ok(())
+    }
+
+    /// Draw the ancestor/descendant tree centered on the selected person.
+    /// Nodes are clickable to re-center; the view scrolls in both directions.
+    fn draw_tree_view(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        let Some(focus) = self.selected_id.clone() else {
+            ui.add_space(24.0);
+            ui.label(
+                egui::RichText::new("Select a person on the left to see their tree.")
+                    .color(pal.muted),
+            );
+            return;
+        };
+        let lay = echelon::tree::layout(&self.links, &focus, 4, 4);
+        if lay.nodes.is_empty() {
+            ui.label("Nothing to show.");
+            return;
+        }
+
+        // Display text per person id.
+        let info: std::collections::HashMap<String, (String, String)> = self
+            .people
+            .iter()
+            .map(|p| (p.id.clone(), (p.name.clone(), short_years(p))))
+            .collect();
+
+        const COL_W: f32 = 210.0;
+        const ROW_H: f32 = 66.0;
+        const BOX_W: f32 = 182.0;
+        const BOX_H: f32 = 50.0;
+        const PAD: f32 = 16.0;
+
+        let min_col = lay.nodes.iter().map(|n| n.col).min().unwrap_or(0);
+        let max_col = lay.nodes.iter().map(|n| n.col).max().unwrap_or(0);
+        let min_row = lay
+            .nodes
+            .iter()
+            .map(|n| n.row)
+            .fold(f64::INFINITY, f64::min);
+        let max_row = lay
+            .nodes
+            .iter()
+            .map(|n| n.row)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let cols = (max_col - min_col) as f32;
+        let rows = (max_row - min_row) as f32;
+        let canvas = egui::vec2(
+            cols * COL_W + BOX_W + PAD * 2.0,
+            rows * ROW_H + BOX_H + PAD * 2.0,
+        );
+
+        let mut clicked: Option<String> = None;
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let (rect, _resp) = ui.allocate_exact_size(canvas, egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                let pos = |col: i32, row: f64| -> egui::Pos2 {
+                    // Ancestors (col < 0) render to the RIGHT, descendants to the
+                    // LEFT: parents sit to the right of their children, matching a
+                    // standard pedigree chart.
+                    egui::pos2(
+                        rect.left() + PAD + (max_col - col) as f32 * COL_W,
+                        rect.top() + PAD + (row - min_row) as f32 * ROW_H,
+                    )
+                };
+                let node_at: std::collections::HashMap<&str, (i32, f64)> = lay
+                    .nodes
+                    .iter()
+                    .map(|n| (n.id.as_str(), (n.col, n.row)))
+                    .collect();
+
+                // Connectors first, so boxes sit on top.
+                for edge in &lay.edges {
+                    if let (Some(&(pc, pr)), Some(&(cc, cr))) = (
+                        node_at.get(edge.parent.as_str()),
+                        node_at.get(edge.child.as_str()),
+                    ) {
+                        let p = pos(pc, pr);
+                        let c = pos(cc, cr);
+                        // Connect the right edge of the left-hand box to the left
+                        // edge of the right-hand box, whichever is which.
+                        let (left, right) = if p.x <= c.x { (p, c) } else { (c, p) };
+                        let from = egui::pos2(left.x + BOX_W, left.y + BOX_H / 2.0);
+                        let to = egui::pos2(right.x, right.y + BOX_H / 2.0);
+                        let mid_x = (from.x + to.x) / 2.0;
+                        let stroke = egui::Stroke::new(1.5, pal.hairline);
+                        painter.line_segment([from, egui::pos2(mid_x, from.y)], stroke);
+                        painter.line_segment(
+                            [egui::pos2(mid_x, from.y), egui::pos2(mid_x, to.y)],
+                            stroke,
+                        );
+                        painter.line_segment([egui::pos2(mid_x, to.y), to], stroke);
+                    }
+                }
+
+                for node in &lay.nodes {
+                    let top_left = pos(node.col, node.row);
+                    let node_rect = egui::Rect::from_min_size(top_left, egui::vec2(BOX_W, BOX_H));
+                    let resp = ui.interact(
+                        node_rect,
+                        ui.id().with(("treenode", &node.id)),
+                        egui::Sense::click(),
+                    );
+                    let is_focus = node.id == focus;
+                    let fill = if is_focus {
+                        pal.accent
+                    } else if resp.hovered() {
+                        pal.accent_tint
+                    } else {
+                        pal.card
+                    };
+                    let text_color = if is_focus { pal.on_accent } else { pal.ink };
+                    painter.rect(
+                        node_rect,
+                        egui::CornerRadius::same(8),
+                        fill,
+                        egui::Stroke::new(1.0, pal.hairline),
+                        egui::StrokeKind::Inside,
+                    );
+                    let (name, years) = info
+                        .get(&node.id)
+                        .cloned()
+                        .unwrap_or_else(|| (node.id.clone(), String::new()));
+                    painter.text(
+                        egui::pos2(node_rect.left() + 10.0, node_rect.top() + 8.0),
+                        egui::Align2::LEFT_TOP,
+                        truncate(&name, 22),
+                        egui::FontId::proportional(14.0),
+                        text_color,
+                    );
+                    let sub = if years.is_empty() {
+                        node.id.clone()
+                    } else {
+                        format!("{} · {years}", node.id)
+                    };
+                    painter.text(
+                        egui::pos2(node_rect.left() + 10.0, node_rect.top() + 28.0),
+                        egui::Align2::LEFT_TOP,
+                        truncate(&sub, 26),
+                        egui::FontId::proportional(11.0),
+                        if is_focus { pal.on_accent } else { pal.muted },
+                    );
+                    if resp.clicked() {
+                        clicked = Some(node.id.clone());
+                    }
+                }
+            });
+
+        if let Some(id) = clicked {
+            self.selected_id = Some(id);
+            self.new_alias.clear();
+            self.selected_parent = None;
+            self.editing_id = None;
+            self.pending_unlink = None;
+            self.pending_delete = None;
+        }
+    }
     fn draw_database_picker(&mut self, ctx: &egui::Context) {
         if !self.picker_open {
             return;
         }
         let mut open = true;
         let mut confirmed = false;
+        let mut import_confirmed = false;
+        let mut export_requested = false;
         egui::Window::new("Choose an Echelon database")
             .open(&mut open)
             .default_size([620.0, 520.0])
@@ -373,6 +584,63 @@ impl EchelonApp {
                         }
                     }
                 });
+                ui.separator();
+                ui.label("Import a GEDCOM (.ged) file into the CURRENT database (adds people, keeps existing ones):");
+                match std::fs::read_dir(&self.picker_dir) {
+                    Ok(entries) => {
+                        let mut geds: Vec<_> = entries
+                            .filter_map(Result::ok)
+                            .filter(|entry| {
+                                entry.path().extension().is_some_and(|ext| {
+                                    let ext = ext.to_ascii_lowercase();
+                                    ext == "ged" || ext == "gedcom"
+                                })
+                            })
+                            .take(250)
+                            .collect();
+                        geds.sort_by_key(|entry| entry.file_name());
+                        if geds.is_empty() {
+                            ui.weak("(No .ged files in this folder — use Up/Folder above to browse.)");
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("ged_list")
+                                .max_height(120.0)
+                                .show(ui, |ui| {
+                                    for entry in geds {
+                                        let name = entry.file_name().to_string_lossy().into_owned();
+                                        if ui.button(format!("[GEDCOM] {name}")).clicked() {
+                                            self.pending_import = Some(entry.path());
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                    Err(error) => {
+                        ui.colored_label(egui::Color32::RED, format!("Cannot read folder: {error}"));
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Export current database to GEDCOM:");
+                    ui.text_edit_singleline(&mut self.export_name);
+                    if ui.button("Export…").clicked() {
+                        export_requested = true;
+                    }
+                });
+                if let Some(path) = self.pending_import.clone() {
+                    ui.separator();
+                    ui.strong("Import this GEDCOM into the current database:");
+                    ui.monospace(path.display().to_string());
+                    ui.label("People and family links are ADDED; nothing existing is deleted.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Confirm import").clicked() {
+                            import_confirmed = true;
+                        }
+                        if ui.button("Cancel import").clicked() {
+                            self.pending_import = None;
+                        }
+                    });
+                }
                 if let Some((path, create)) = &self.pending_switch {
                     ui.separator();
                     ui.strong(if *create { "Create and switch to:" } else { "Switch to:" });
@@ -387,6 +655,32 @@ impl EchelonApp {
         self.picker_open = open;
         if !open {
             self.pending_switch = None;
+            self.pending_import = None;
+        }
+        if import_confirmed
+            && let Some(path) = self.pending_import.take()
+            && let Err(error) = self.import_gedcom_file(&path)
+        {
+            self.notice = error;
+        }
+        if export_requested {
+            let name = Path::new(self.export_name.trim());
+            if self.export_name.trim().is_empty()
+                || name.components().count() != 1
+                || name.file_name().is_none()
+            {
+                self.notice = "Use a filename with no folder separators for export.".into();
+            } else {
+                let name = if name.extension().is_some() {
+                    name.to_path_buf()
+                } else {
+                    name.with_extension("ged")
+                };
+                let target = self.picker_dir.join(name);
+                if let Err(error) = self.export_gedcom_file(&target) {
+                    self.notice = error;
+                }
+            }
         }
         if confirmed {
             if let Some((path, create)) = self.pending_switch.clone() {
@@ -541,6 +835,15 @@ impl eframe::App for EchelonApp {
         let mut save_alias_requested = false;
         let mut remove_alias_requested = None;
         egui::CentralPanel::default().show_inside(root, |ui| {
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.show_tree, false, "Profile");
+                ui.selectable_value(&mut self.show_tree, true, "Tree view");
+            });
+            ui.separator();
+            if self.show_tree {
+                self.draw_tree_view(ui, pal);
+            } else {
             egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(20.0);
             card_frame(pal).show(ui, |ui| {
@@ -751,6 +1054,7 @@ impl eframe::App for EchelonApp {
                 });
             }
             });
+            }
         });
         if save_alias_requested {
             self.save_alias();
@@ -782,6 +1086,35 @@ impl eframe::App for EchelonApp {
             self.link_parent(&parent);
         }
         self.draw_database_picker(root.ctx());
+    }
+}
+
+/// Compact "b.1900–d.1970" style lifespan from whatever date text is recorded,
+/// extracting a 4-digit year where possible. Returns "" when nothing is known.
+fn short_years(person: &echelon::Person) -> String {
+    let year = |text: &Option<String>| -> Option<String> {
+        let text = text.as_deref()?;
+        text.split(|c: char| !c.is_ascii_digit())
+            .find(|t| t.len() == 4)
+            .map(str::to_owned)
+    };
+    let birth = year(&person.birth_date);
+    let death = year(&person.death_date);
+    match (birth, death) {
+        (Some(b), Some(d)) => format!("{b}–{d}"),
+        (Some(b), None) => format!("b. {b}"),
+        (None, Some(d)) => format!("d. {d}"),
+        (None, None) => String::new(),
+    }
+}
+
+/// Truncate `text` to at most `max` characters, adding an ellipsis when cut.
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        let kept: String = text.chars().take(max.saturating_sub(1)).collect();
+        format!("{kept}…")
     }
 }
 
@@ -1163,6 +1496,20 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 720.0])
             .with_min_inner_size([720.0, 480.0]),
+        // Use the wgpu (Vulkan) backend: the glow/OpenGL path renders a black,
+        // frozen window on hybrid Intel+NVIDIA (Optimus) setups under X11.
+        renderer: eframe::Renderer::Wgpu,
+        // Prefer the low-power / integrated GPU. The default HighPerformance
+        // adapter grabs the discrete NVIDIA GPU, which under PRIME blanks the
+        // whole screen on launch. LowPower targets the GPU that drives the
+        // display on hybrid machines and is harmless on single-GPU systems.
+        wgpu_options: {
+            let mut cfg = eframe::egui_wgpu::WgpuConfiguration::default();
+            if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = cfg.wgpu_setup {
+                setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
+            }
+            cfg
+        },
         ..Default::default()
     };
     eframe::run_native(

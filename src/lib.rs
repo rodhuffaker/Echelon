@@ -1,5 +1,7 @@
 //! Search primitives for a local-first family tree. No RootsMagic dependency.
+pub mod gedcom;
 pub mod storage;
+pub mod tree;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 #[derive(Clone, Debug)]

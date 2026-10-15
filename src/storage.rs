@@ -180,6 +180,62 @@ impl Store {
         Ok(())
     }
 
+    /// Import a parsed GEDCOM tree into this database in one transaction.
+    ///
+    /// Every INDI becomes a new person (fresh ids are assigned; GEDCOM xrefs are
+    /// NOT reused as Echelon ids), aliases are carried over, and each
+    /// parent/child link is recreated between the newly inserted people. The
+    /// whole import is atomic: on any error nothing is written. Returns the
+    /// number of people imported. People with no usable name are stored as
+    /// "Unknown"; self-links and duplicate links are skipped.
+    pub fn import_gedcom(&mut self, tree: &crate::gedcom::GedcomTree) -> rusqlite::Result<usize> {
+        let tx = self.connection.transaction()?;
+        let mut id_of: std::collections::HashMap<&str, i64> =
+            std::collections::HashMap::with_capacity(tree.people.len());
+        for person in &tree.people {
+            let name = person.name.trim();
+            let name = if name.is_empty() { "Unknown" } else { name };
+            tx.execute(
+                "INSERT INTO person(name, birth_place, birth_date, death_date, death_place, sex)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    name,
+                    clean_optional(person.birth_place.as_deref()),
+                    clean_optional(person.birth_date.as_deref()),
+                    clean_optional(person.death_date.as_deref()),
+                    clean_optional(person.death_place.as_deref()),
+                    clean_optional(person.sex.as_deref()),
+                ],
+            )?;
+            let new_id = tx.last_insert_rowid();
+            id_of.insert(person.xref.as_str(), new_id);
+            for alias in &person.aliases {
+                let alias = alias.trim();
+                if !alias.is_empty() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO alias(person_id, value) VALUES (?1, ?2)",
+                        params![new_id, alias],
+                    )?;
+                }
+            }
+        }
+        for (parent_xref, child_xref) in &tree.links {
+            if let (Some(&parent_id), Some(&child_id)) = (
+                id_of.get(parent_xref.as_str()),
+                id_of.get(child_xref.as_str()),
+            ) {
+                if parent_id != child_id {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO parent_child(parent_id, child_id) VALUES (?1, ?2)",
+                        params![parent_id, child_id],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(tree.people.len())
+    }
+
     pub fn add_alias(&mut self, person: &str, value: &str) -> rusqlite::Result<()> {
         let value = value.trim();
         if value.is_empty() {

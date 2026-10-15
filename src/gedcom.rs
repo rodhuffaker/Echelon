@@ -1,0 +1,521 @@
+//! Minimal GEDCOM 5.5.1 reader: enough to import people and parent/child
+//! links into an Echelon database. Not a full GEDCOM implementation — we read
+//! INDI name/sex/birth/death and FAM husband/wife/child relationships, and
+//! ignore everything else (sources, notes, events we don't model yet).
+
+/// A person parsed from an INDI record, keyed by its GEDCOM cross-reference id.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GedcomPerson {
+    pub xref: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub sex: Option<String>,
+    pub birth_date: Option<String>,
+    pub birth_place: Option<String>,
+    pub death_date: Option<String>,
+    pub death_place: Option<String>,
+}
+
+/// The parsed tree: people plus `(parent_xref, child_xref)` links.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct GedcomTree {
+    pub people: Vec<GedcomPerson>,
+    pub links: Vec<(String, String)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum GedcomError {
+    /// No INDI records were found — this is almost certainly not a GEDCOM file.
+    NoPeople,
+}
+
+impl std::fmt::Display for GedcomError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GedcomError::NoPeople => write!(f, "No individuals (INDI records) found"),
+        }
+    }
+}
+
+impl std::error::Error for GedcomError {}
+
+/// One parsed GEDCOM line: `level [@xref@] tag [value]`.
+struct Line<'a> {
+    level: u8,
+    xref: Option<&'a str>,
+    tag: &'a str,
+    value: Option<&'a str>,
+}
+
+fn parse_line(raw: &str) -> Option<Line<'_>> {
+    // GEDCOM lines can carry a BOM on the first line; trim it defensively.
+    let raw = raw
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches(['\r', '\n']);
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.splitn(2, ' ');
+    let level: u8 = parts.next()?.parse().ok()?;
+    let rest = parts.next()?.trim_start();
+    let (xref, rest) = if let Some(after) = rest.strip_prefix('@') {
+        let end = after.find('@')?;
+        (Some(&after[..end]), after[end + 1..].trim_start())
+    } else {
+        (None, rest)
+    };
+    let mut tv = rest.splitn(2, ' ');
+    let tag = tv.next()?;
+    if tag.is_empty() {
+        return None;
+    }
+    let value = tv.next().map(str::trim).filter(|v| !v.is_empty());
+    Some(Line {
+        level,
+        xref,
+        tag,
+        value,
+    })
+}
+
+/// Turn a GEDCOM NAME value like `John /Smith/` into a display name `John Smith`.
+fn clean_name(value: &str) -> String {
+    value
+        .replace('/', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Event {
+    None,
+    Birth,
+    Death,
+}
+
+/// Parse GEDCOM text into a tree of people and links.
+pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
+    let mut people: Vec<GedcomPerson> = Vec::new();
+    let mut links: Vec<(String, String)> = Vec::new();
+
+    // Current record state.
+    let mut cur_person: Option<usize> = None;
+    let mut event = Event::None;
+    // Current family: parents and children accumulated until the record ends.
+    let mut fam_parents: Vec<String> = Vec::new();
+    let mut fam_children: Vec<String> = Vec::new();
+
+    let flush_family = |parents: &mut Vec<String>,
+                        children: &mut Vec<String>,
+                        links: &mut Vec<(String, String)>| {
+        for parent in parents.iter() {
+            for child in children.iter() {
+                links.push((parent.clone(), child.clone()));
+            }
+        }
+        parents.clear();
+        children.clear();
+    };
+
+    for raw in text.lines() {
+        let Some(line) = parse_line(raw) else {
+            continue;
+        };
+
+        if line.level == 0 {
+            // A new top-level record ends the previous person/family.
+            flush_family(&mut fam_parents, &mut fam_children, &mut links);
+            cur_person = None;
+            event = Event::None;
+            match line.tag {
+                "INDI" => {
+                    if let Some(xref) = line.xref {
+                        people.push(GedcomPerson {
+                            xref: xref.to_owned(),
+                            ..Default::default()
+                        });
+                        cur_person = Some(people.len() - 1);
+                    }
+                }
+                "FAM" => { /* parents/children arrive on level-1 lines */ }
+                _ => {}
+            }
+            continue;
+        }
+
+        if let Some(index) = cur_person {
+            let person = &mut people[index];
+            match (line.level, line.tag) {
+                (1, "NAME") => {
+                    event = Event::None;
+                    if let Some(value) = line.value {
+                        let name = clean_name(value);
+                        if !name.is_empty() {
+                            if person.name.is_empty() {
+                                person.name = name;
+                            } else if !person.aliases.contains(&name) {
+                                person.aliases.push(name);
+                            }
+                        }
+                    }
+                }
+                (1, "SEX") => {
+                    event = Event::None;
+                    person.sex = line.value.map(|v| v.trim().to_owned());
+                }
+                (1, "BIRT") => event = Event::Birth,
+                (1, "DEAT") => event = Event::Death,
+                (1, _) => event = Event::None,
+                (2, "DATE") => match event {
+                    Event::Birth => person.birth_date = line.value.map(str::to_owned),
+                    Event::Death => person.death_date = line.value.map(str::to_owned),
+                    Event::None => {}
+                },
+                (2, "PLAC") => match event {
+                    Event::Birth => person.birth_place = line.value.map(str::to_owned),
+                    Event::Death => person.death_place = line.value.map(str::to_owned),
+                    Event::None => {}
+                },
+                _ => {}
+            }
+        } else if line.level == 1 {
+            // Inside a FAM record.
+            match line.tag {
+                "HUSB" | "WIFE" => {
+                    if let Some(xref) = line.xref.or(line.value.map(|v| v.trim_matches('@'))) {
+                        fam_parents.push(xref.to_owned());
+                    }
+                }
+                "CHIL" => {
+                    if let Some(xref) = line.xref.or(line.value.map(|v| v.trim_matches('@'))) {
+                        fam_children.push(xref.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    flush_family(&mut fam_parents, &mut fam_children, &mut links);
+
+    if people.is_empty() {
+        return Err(GedcomError::NoPeople);
+    }
+    Ok(GedcomTree { people, links })
+}
+
+/// Format a display name back into a GEDCOM NAME value, wrapping the last
+/// whitespace-separated token in surname slashes (`John Smith` -> `John /Smith/`).
+/// Single-token names are emitted as-is.
+fn gedcom_name(name: &str) -> String {
+    let parts: Vec<&str> = name.split_whitespace().collect();
+    match parts.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} /{}/", rest.join(" "), last),
+        _ => name.trim().to_owned(),
+    }
+}
+
+/// Map a stored sex value to a GEDCOM SEX tag value. Recognizes M/F (and
+/// Male/Female); anything else is passed through trimmed so it round-trips.
+fn gedcom_sex(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with('m') {
+        Some("M".to_owned())
+    } else if lower.starts_with('f') {
+        Some("F".to_owned())
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Serialize people and parent/child links into a GEDCOM 5.5.1 document.
+///
+/// Person ids (`I1`, `I2`, …) are reused verbatim as INDI cross-references.
+/// Families are synthesized by grouping each child under the exact set of its
+/// parents; within a family, a male parent becomes HUSB and a female WIFE, with
+/// unknown-sex parents filling whichever slot is free. FAMC/FAMS pointers are
+/// emitted so external tools link individuals to their families. Echelon has no
+/// marriage model, so childless couples cannot be represented and are omitted.
+pub fn write(people: &[crate::Person], links: &[(String, String)]) -> String {
+    use std::collections::BTreeMap;
+
+    let sex_of: std::collections::HashMap<&str, &str> = people
+        .iter()
+        .filter_map(|p| p.sex.as_deref().map(|s| (p.id.as_str(), s)))
+        .collect();
+    let valid_ids: std::collections::HashSet<&str> = people.iter().map(|p| p.id.as_str()).collect();
+
+    // Group children by their sorted set of parents.
+    let mut parents_of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (parent, child) in links {
+        if valid_ids.contains(parent.as_str()) && valid_ids.contains(child.as_str()) {
+            parents_of
+                .entry(child.as_str())
+                .or_default()
+                .push(parent.as_str());
+        }
+    }
+    let mut families: BTreeMap<Vec<&str>, Vec<&str>> = BTreeMap::new();
+    for (child, parents) in &parents_of {
+        let mut key = parents.clone();
+        key.sort_unstable();
+        key.dedup();
+        families.entry(key).or_default().push(child);
+    }
+
+    // Assign stable family ids and record each person's FAMS/FAMC memberships.
+    let mut fam_list: Vec<(String, Vec<&str>, Vec<&str>)> = Vec::new();
+    let mut fams: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut famc: BTreeMap<&str, String> = BTreeMap::new();
+    for (index, (parents, children)) in families.iter().enumerate() {
+        let fam_id = format!("F{}", index + 1);
+        for parent in parents {
+            fams.entry(parent).or_default().push(fam_id.clone());
+        }
+        for child in children {
+            // A child keeps the first family it appears in (one FAMC in 5.5.1).
+            famc.entry(child).or_insert_with(|| fam_id.clone());
+        }
+        fam_list.push((fam_id, parents.clone(), children.clone()));
+    }
+
+    let mut out = String::new();
+    out.push_str("0 HEAD\n");
+    out.push_str("1 SOUR Echelon\n");
+    out.push_str("1 GEDC\n2 VERS 5.5.1\n2 FORM LINEAGE-LINKED\n");
+    out.push_str("1 CHAR UTF-8\n");
+
+    for person in people {
+        let id = person.id.as_str();
+        out.push_str(&format!("0 @{id}@ INDI\n"));
+        out.push_str(&format!("1 NAME {}\n", gedcom_name(&person.name)));
+        for alias in &person.aliases {
+            let alias = alias.trim();
+            if !alias.is_empty() {
+                out.push_str(&format!("1 NAME {}\n", gedcom_name(alias)));
+            }
+        }
+        if let Some(sex) = person.sex.as_deref().and_then(gedcom_sex) {
+            out.push_str(&format!("1 SEX {sex}\n"));
+        }
+        write_event(&mut out, "BIRT", &person.birth_date, &person.birth_place);
+        write_event(&mut out, "DEAT", &person.death_date, &person.death_place);
+        if let Some(fam_id) = famc.get(id) {
+            out.push_str(&format!("1 FAMC @{fam_id}@\n"));
+        }
+        if let Some(ids) = fams.get(id) {
+            for fam_id in ids {
+                out.push_str(&format!("1 FAMS @{fam_id}@\n"));
+            }
+        }
+    }
+
+    for (fam_id, parents, children) in &fam_list {
+        out.push_str(&format!("0 @{fam_id}@ FAM\n"));
+        let mut husb: Option<&str> = None;
+        let mut wife: Option<&str> = None;
+        let mut unknown: Vec<&str> = Vec::new();
+        for parent in parents {
+            match sex_of.get(parent).map(|s| s.trim().to_lowercase()) {
+                Some(s) if s.starts_with('m') && husb.is_none() => husb = Some(parent),
+                Some(s) if s.starts_with('f') && wife.is_none() => wife = Some(parent),
+                _ => unknown.push(parent),
+            }
+        }
+        for parent in unknown {
+            if husb.is_none() {
+                husb = Some(parent);
+            } else if wife.is_none() {
+                wife = Some(parent);
+            }
+            // >2 parents cannot fit a single FAM; the FAMC/FAMS on the person
+            // record still records membership even if a slot is unavailable.
+        }
+        if let Some(h) = husb {
+            out.push_str(&format!("1 HUSB @{h}@\n"));
+        }
+        if let Some(w) = wife {
+            out.push_str(&format!("1 WIFE @{w}@\n"));
+        }
+        for child in children {
+            out.push_str(&format!("1 CHIL @{child}@\n"));
+        }
+    }
+
+    out.push_str("0 TRLR\n");
+    out
+}
+
+fn write_event(out: &mut String, tag: &str, date: &Option<String>, place: &Option<String>) {
+    let date = date.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let place = place.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if date.is_none() && place.is_none() {
+        return;
+    }
+    out.push_str(&format!("1 {tag}\n"));
+    if let Some(date) = date {
+        out.push_str(&format!("2 DATE {date}\n"));
+    }
+    if let Some(place) = place {
+        out.push_str(&format!("2 PLAC {place}\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Person;
+
+    fn person(id: &str, name: &str) -> Person {
+        Person {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            aliases: Vec::new(),
+            sex: None,
+            birth_place: None,
+            birth_date: None,
+            death_date: None,
+            death_place: None,
+        }
+    }
+
+    #[test]
+    fn export_round_trips_through_parser() {
+        let mut john = person("I1", "John Smith");
+        john.sex = Some("M".into());
+        john.birth_date = Some("1 JAN 1900".into());
+        john.birth_place = Some("London, England".into());
+        john.death_date = Some("1970".into());
+        john.death_place = Some("Boston".into());
+        let mut mary = person("I2", "Mary Jones");
+        mary.sex = Some("F".into());
+        mary.aliases = vec!["Mary Smith".into()];
+        let baby = person("I3", "Baby Smith");
+        let people = vec![john, mary, baby];
+        let links = vec![
+            ("I1".to_string(), "I3".to_string()),
+            ("I2".to_string(), "I3".to_string()),
+        ];
+
+        let text = write(&people, &links);
+        let tree = parse(&text).unwrap();
+
+        assert_eq!(tree.people.len(), 3);
+        let j = &tree.people[0];
+        assert_eq!(j.name, "John Smith");
+        assert_eq!(j.sex.as_deref(), Some("M"));
+        assert_eq!(j.birth_date.as_deref(), Some("1 JAN 1900"));
+        assert_eq!(j.birth_place.as_deref(), Some("London, England"));
+        assert_eq!(j.death_date.as_deref(), Some("1970"));
+        assert_eq!(j.death_place.as_deref(), Some("Boston"));
+        let m = &tree.people[1];
+        assert_eq!(m.name, "Mary Jones");
+        assert_eq!(m.aliases, vec!["Mary Smith".to_string()]);
+        // Both parents link to the child, regardless of the xref renumbering.
+        assert_eq!(
+            tree.links,
+            vec![
+                ("I1".to_string(), "I3".to_string()),
+                ("I2".to_string(), "I3".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn export_assigns_husband_and_wife_by_sex() {
+        let mut dad = person("I1", "Dad One");
+        dad.sex = Some("M".into());
+        let mut mom = person("I2", "Mom Two");
+        mom.sex = Some("F".into());
+        let kid = person("I3", "Kid Three");
+        let people = vec![mom, dad, kid]; // order shouldn't matter for roles
+        let links = vec![
+            ("I1".to_string(), "I3".to_string()),
+            ("I2".to_string(), "I3".to_string()),
+        ];
+        let text = write(&people, &links);
+        assert!(text.contains("1 HUSB @I1@"));
+        assert!(text.contains("1 WIFE @I2@"));
+        assert!(text.contains("1 CHIL @I3@"));
+        assert!(text.contains("0 @F1@ FAM"));
+    }
+
+    #[test]
+    fn export_includes_header_and_trailer() {
+        let text = write(&[person("I1", "Solo")], &[]);
+        assert!(text.starts_with("0 HEAD\n"));
+        assert!(text.contains("2 VERS 5.5.1"));
+        assert!(text.trim_end().ends_with("0 TRLR"));
+        assert!(text.contains("0 @I1@ INDI"));
+        assert!(text.contains("1 NAME Solo"));
+    }
+
+    const SAMPLE: &str = "\
+0 HEAD
+1 SOUR Echelon
+0 @I1@ INDI
+1 NAME John /Smith/
+1 SEX M
+1 BIRT
+2 DATE 1 JAN 1900
+2 PLAC London, England
+1 DEAT
+2 DATE 1970
+2 PLAC Boston
+0 @I2@ INDI
+1 NAME Mary /Jones/
+1 NAME Mary /Smith/
+1 SEX F
+0 @I3@ INDI
+1 NAME Baby /Smith/
+0 @F1@ FAM
+1 HUSB @I1@
+1 WIFE @I2@
+1 CHIL @I3@
+0 TRLR
+";
+
+    #[test]
+    fn parses_people_with_vitals() {
+        let tree = parse(SAMPLE).unwrap();
+        assert_eq!(tree.people.len(), 3);
+        let john = &tree.people[0];
+        assert_eq!(john.xref, "I1");
+        assert_eq!(john.name, "John Smith");
+        assert_eq!(john.sex.as_deref(), Some("M"));
+        assert_eq!(john.birth_date.as_deref(), Some("1 JAN 1900"));
+        assert_eq!(john.birth_place.as_deref(), Some("London, England"));
+        assert_eq!(john.death_date.as_deref(), Some("1970"));
+        assert_eq!(john.death_place.as_deref(), Some("Boston"));
+    }
+
+    #[test]
+    fn extra_name_becomes_alias() {
+        let tree = parse(SAMPLE).unwrap();
+        let mary = &tree.people[1];
+        assert_eq!(mary.name, "Mary Jones");
+        assert_eq!(mary.aliases, vec!["Mary Smith".to_string()]);
+    }
+
+    #[test]
+    fn family_links_connect_parents_to_child() {
+        let tree = parse(SAMPLE).unwrap();
+        assert_eq!(
+            tree.links,
+            vec![
+                ("I1".to_string(), "I3".to_string()),
+                ("I2".to_string(), "I3".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_non_gedcom() {
+        assert_eq!(parse("just some text\n"), Err(GedcomError::NoPeople));
+    }
+}
