@@ -1,0 +1,330 @@
+use genealogy_next::storage::Store;
+
+#[test]
+fn opening_existing_rejects_missing_or_unrelated_database_without_creating_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.db");
+    assert!(Store::open_existing(&missing).is_err());
+    assert!(!missing.exists());
+    let foreign = dir.path().join("foreign.db");
+    let raw = rusqlite::Connection::open(&foreign).unwrap();
+    raw.execute_batch("CREATE TABLE unrelated(value TEXT)")
+        .unwrap();
+    drop(raw);
+    assert!(Store::open_existing(&foreign).is_err());
+    let raw = rusqlite::Connection::open(&foreign).unwrap();
+    let count: i64 = raw
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='person'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn opening_existing_accepts_origin_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("family.db");
+    Store::open(&path).unwrap().add_person("Ada", None).unwrap();
+    let store = Store::open_existing(&path).unwrap();
+    assert_eq!(store.load_people().unwrap()[0].name, "Ada");
+}
+
+#[test]
+fn loads_all_family_links_for_search_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("origin.db");
+    let mut store = Store::open(&path).unwrap();
+    let parent = store.add_person("Parent", None).unwrap();
+    let child = store.add_person("Child", None).unwrap();
+    store.add_parent(&parent.id, &child.id).unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.all_links().unwrap(), vec![(parent.id, child.id)]);
+}
+
+#[test]
+fn aliases_are_searchable_after_reopen_and_removable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("origin.db");
+    let mut store = Store::open(&path).unwrap();
+    let person = store.add_person("José Muñoz", None).unwrap();
+    store.add_alias(&person.id, "Pepe Muñoz").unwrap();
+    assert!(store.add_alias(&person.id, "Pepe Muñoz").is_err());
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    let people = store.load_people().unwrap();
+    assert_eq!(people[0].aliases, vec!["Pepe Muñoz"]);
+    assert_eq!(
+        genealogy_next::search(&people, "pepe")[0].person.id,
+        person.id
+    );
+    store.remove_alias(&person.id, "Pepe Muñoz").unwrap();
+    assert!(store.load_people().unwrap()[0].aliases.is_empty());
+}
+
+#[test]
+fn invalid_alias_cannot_change_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("origin.db")).unwrap();
+    let person = store.add_person("Ada", None).unwrap();
+    assert!(store.add_alias(&person.id, "  ").is_err());
+    assert!(store.add_alias("I999", "A").is_err());
+    assert!(store.load_people().unwrap()[0].aliases.is_empty());
+}
+
+#[test]
+fn v1_database_gains_aliases_without_losing_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("origin.db");
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT, birth_place TEXT, birth_date TEXT, death_date TEXT, death_place TEXT); INSERT INTO person(id,name) VALUES(1,'Ada'),(2,'Byron'); CREATE TABLE parent_child(parent_id INTEGER,child_id INTEGER,PRIMARY KEY(parent_id,child_id)); INSERT INTO parent_child VALUES(1,2); PRAGMA user_version = 1;").unwrap();
+    drop(raw);
+    let mut store = Store::open(&path).unwrap();
+    store.add_alias("I1", "Augusta Ada").unwrap();
+    assert_eq!(store.load_people().unwrap().len(), 2);
+    assert_eq!(store.parents_of("I2").unwrap(), vec!["I1"]);
+    assert_eq!(store.load_people().unwrap()[0].aliases, vec!["Augusta Ada"]);
+}
+
+#[test]
+fn v2_database_gains_sex_without_losing_people_or_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("origin.db");
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT, birth_place TEXT, birth_date TEXT, death_date TEXT, death_place TEXT); INSERT INTO person(id,name) VALUES(1,'Ada'),(2,'Byron'); CREATE TABLE parent_child(parent_id INTEGER,child_id INTEGER,PRIMARY KEY(parent_id,child_id)); INSERT INTO parent_child VALUES(1,2); CREATE TABLE alias(person_id INTEGER, value TEXT, PRIMARY KEY(person_id,value)); PRAGMA user_version = 2;").unwrap();
+    drop(raw);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.load_people().unwrap()[0].sex, None);
+    store
+        .update_profile("I1", "Ada", Some("Female"), None, None, None, None)
+        .unwrap();
+    assert_eq!(store.parents_of("I2").unwrap(), vec!["I1"]);
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(
+        reopened.load_people().unwrap()[0].sex.as_deref(),
+        Some("Female")
+    );
+}
+
+#[test]
+fn future_database_is_refused_without_schema_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("origin.db");
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("PRAGMA user_version = 99; CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT, birth_place TEXT);").unwrap();
+    drop(raw);
+    assert!(Store::open(&path).is_err());
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let count: i64 = raw
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='parent_child'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn old_database_migrates_without_losing_people_or_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("origin.db");
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT NOT NULL, birth_place TEXT); INSERT INTO person VALUES(1,'Ada','London'); INSERT INTO person VALUES(2,'Byron',NULL); CREATE TABLE parent_child(parent_id INTEGER, child_id INTEGER, PRIMARY KEY(parent_id,child_id)); INSERT INTO parent_child VALUES(1,2);").unwrap();
+    drop(raw);
+    let store = Store::open(&path).unwrap();
+    let people = store.load_people().unwrap();
+    assert_eq!(people.len(), 2);
+    assert_eq!(people[0].birth_date, None);
+    assert_eq!(people[0].death_date, None);
+    assert_eq!(people[0].death_place, None);
+    assert_eq!(store.parents_of("I2").unwrap(), vec!["I1"]);
+}
+
+#[test]
+fn vital_dates_and_death_place_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("origin.db");
+    let mut store = Store::open(&path).unwrap();
+    let person = store.add_person("Ada", Some("London")).unwrap();
+    store
+        .update_profile(
+            &person.id,
+            "Ada Lovelace",
+            Some("Female"),
+            Some("London"),
+            Some("10 DEC 1815"),
+            Some("27 NOV 1852"),
+            Some("Marylebone, London"),
+        )
+        .unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    let saved = &store.load_people().unwrap()[0];
+    assert_eq!(saved.sex.as_deref(), Some("Female"));
+    assert_eq!(saved.birth_date.as_deref(), Some("10 DEC 1815"));
+    assert_eq!(saved.death_date.as_deref(), Some("27 NOV 1852"));
+    assert_eq!(saved.death_place.as_deref(), Some("Marylebone, London"));
+}
+
+#[test]
+fn editing_person_preserves_id_and_family_links_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("origin.db");
+    let mut store = Store::open(&path).unwrap();
+    let parent = store.add_person("Ada", Some("London")).unwrap();
+    let child = store.add_person("Byron", None).unwrap();
+    store.add_parent(&parent.id, &child.id).unwrap();
+    let updated = store
+        .update_profile(&parent.id, "Ada Lovelace", None, None, None, None, None)
+        .unwrap();
+    assert_eq!(updated.id, parent.id);
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.load_people().unwrap()[0].name, "Ada Lovelace");
+    assert_eq!(store.load_people().unwrap()[0].birth_place, None);
+    assert_eq!(store.parents_of(&child.id).unwrap(), vec![parent.id]);
+}
+
+#[test]
+fn rejected_edit_does_not_change_existing_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("origin.db")).unwrap();
+    let person = store.add_person("Ada", Some("London")).unwrap();
+    assert!(
+        store
+            .update_profile(&person.id, "  ", None, None, None, None, None)
+            .is_err()
+    );
+    assert!(
+        store
+            .update_profile("I999", "Other", None, None, None, None, None)
+            .is_err()
+    );
+    assert_eq!(store.load_people().unwrap()[0].name, "Ada");
+}
+
+#[test]
+fn deleting_person_removes_links_and_aliases_but_keeps_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("origin.db");
+    let mut store = Store::open(&path).unwrap();
+    let a = store.add_person("A", None).unwrap();
+    let b = store.add_person("B", None).unwrap();
+    let c = store.add_person("C", None).unwrap();
+    store.add_parent(&a.id, &b.id).unwrap();
+    store.add_parent(&b.id, &c.id).unwrap();
+    store.add_alias(&b.id, "Bee").unwrap();
+    store.delete_person(&b.id).unwrap();
+    // Deleting an already-gone person fails without side effects.
+    assert!(store.delete_person(&b.id).is_err());
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    let people = store.load_people().unwrap();
+    assert_eq!(people.len(), 2);
+    assert!(people.iter().all(|p| p.id != b.id));
+    assert!(store.children_of(&a.id).unwrap().is_empty());
+    assert!(store.parents_of(&c.id).unwrap().is_empty());
+    assert!(store.all_links().unwrap().is_empty());
+}
+
+#[test]
+fn unlinking_one_relationship_preserves_other_relatives() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("origin.db");
+    let mut store = Store::open(&path).unwrap();
+    let parent = store.add_person("Ada", None).unwrap();
+    let child_a = store.add_person("A", None).unwrap();
+    let child_b = store.add_person("B", None).unwrap();
+    store.add_parent(&parent.id, &child_a.id).unwrap();
+    store.add_parent(&parent.id, &child_b.id).unwrap();
+    store.remove_parent(&parent.id, &child_a.id).unwrap();
+    assert!(store.remove_parent(&parent.id, &child_a.id).is_err());
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.children_of(&parent.id).unwrap(), vec![child_b.id]);
+    assert!(store.parents_of(&child_a.id).unwrap().is_empty());
+}
+
+#[test]
+fn parent_child_link_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("origin.db");
+    let mut store = Store::open(&path).unwrap();
+    let parent = store.add_person("Ada", None).unwrap();
+    let child = store.add_person("Byron", None).unwrap();
+    store.add_parent(&parent.id, &child.id).unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.parents_of(&child.id).unwrap(),
+        vec![parent.id.clone()]
+    );
+    assert_eq!(
+        store.children_of(&parent.id).unwrap(),
+        vec![child.id.clone()]
+    );
+}
+
+#[test]
+fn rejects_self_link_cycles_and_duplicate_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("origin.db")).unwrap();
+    let a = store.add_person("A", None).unwrap();
+    let b = store.add_person("B", None).unwrap();
+    assert!(store.add_parent(&a.id, &a.id).is_err());
+    store.add_parent(&a.id, &b.id).unwrap();
+    assert!(store.add_parent(&a.id, &b.id).is_err());
+    assert!(store.add_parent(&b.id, &a.id).is_err());
+    assert_eq!(store.children_of(&a.id).unwrap(), vec![b.id]);
+}
+
+#[test]
+fn rejects_cycle_across_multiple_generations() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("origin.db")).unwrap();
+    let a = store.add_person("A", None).unwrap();
+    let b = store.add_person("B", None).unwrap();
+    let c = store.add_person("C", None).unwrap();
+    store.add_parent(&a.id, &b.id).unwrap();
+    store.add_parent(&b.id, &c.id).unwrap();
+    assert!(store.add_parent(&c.id, &a.id).is_err());
+    assert_eq!(store.parents_of(&a.id).unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn missing_people_cannot_be_linked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("origin.db")).unwrap();
+    let a = store.add_person("A", None).unwrap();
+    assert!(store.add_parent(&a.id, "I999").is_err());
+    assert!(store.add_parent("not-an-id", &a.id).is_err());
+}
+
+#[test]
+fn person_survives_close_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("origin.db");
+    {
+        let mut store = Store::open(&path).unwrap();
+        let person = store.add_person("Ada Lovelace", Some("London")).unwrap();
+        assert_eq!(person.id, "I1");
+    }
+    let store = Store::open(&path).unwrap();
+    let people = store.load_people().unwrap();
+    assert_eq!(people.len(), 1);
+    assert_eq!(people[0].name, "Ada Lovelace");
+    assert_eq!(people[0].birth_place.as_deref(), Some("London"));
+}
+
+#[test]
+fn invalid_person_is_not_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("origin.db");
+    let mut store = Store::open(&path).unwrap();
+    assert!(store.add_person("  ", None).is_err());
+    assert!(store.load_people().unwrap().is_empty());
+}

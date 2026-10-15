@@ -1,0 +1,159 @@
+//! Search primitives for a local-first family tree. No RootsMagic dependency.
+pub mod storage;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+#[derive(Clone, Debug)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub sex: Option<String>,
+    pub birth_place: Option<String>,
+    pub birth_date: Option<String>,
+    pub death_date: Option<String>,
+    pub death_place: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct SearchResult<'a> {
+    pub person: &'a Person,
+    pub reason: String,
+    pub score: u16,
+}
+
+fn normalize(text: &str) -> String {
+    text.nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn token_match(haystack: &str, terms: &[&str]) -> bool {
+    let words: Vec<&str> = haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    terms
+        .iter()
+        .all(|term| words.iter().any(|word| word.starts_with(term)))
+}
+
+/// Match every query term across fields, then rank and explain the strongest hits.
+pub fn search<'a>(people: &'a [Person], query: &str) -> Vec<SearchResult<'a>> {
+    search_with_family(people, &[], query)
+}
+
+/// Search personal fields and linked parents/children without changing the stored people.
+pub fn search_with_family<'a>(
+    people: &'a [Person],
+    links: &[(String, String)],
+    query: &str,
+) -> Vec<SearchResult<'a>> {
+    let by_id: std::collections::HashMap<&str, &Person> =
+        people.iter().map(|p| (p.id.as_str(), p)).collect();
+    let mut family: std::collections::HashMap<&str, Vec<(&'static str, String, u16)>> =
+        std::collections::HashMap::new();
+    for (parent_id, child_id) in links {
+        if let (Some(parent), Some(child)) =
+            (by_id.get(parent_id.as_str()), by_id.get(child_id.as_str()))
+        {
+            family.entry(child_id.as_str()).or_default().push((
+                "parent",
+                normalize(&parent.name),
+                30,
+            ));
+            family.entry(parent_id.as_str()).or_default().push((
+                "child",
+                normalize(&child.name),
+                28,
+            ));
+            for alias in &parent.aliases {
+                family
+                    .entry(child_id.as_str())
+                    .or_default()
+                    .push(("parent", normalize(alias), 26));
+            }
+            for alias in &child.aliases {
+                family
+                    .entry(parent_id.as_str())
+                    .or_default()
+                    .push(("child", normalize(alias), 24));
+            }
+        }
+    }
+    let query = normalize(query.trim());
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let mut results: Vec<_> = people
+        .iter()
+        .filter_map(|person| {
+            let id = normalize(&person.id);
+            let name = normalize(&person.name);
+            if id == query {
+                return Some(SearchResult {
+                    person,
+                    reason: "ID".into(),
+                    score: 1000,
+                });
+            }
+            if name == query {
+                return Some(SearchResult {
+                    person,
+                    reason: "name".into(),
+                    score: 900,
+                });
+            }
+            let mut fields = vec![("name", name.as_str(), 70u16), ("ID", id.as_str(), 65)];
+            let aliases: Vec<String> = person.aliases.iter().map(|a| normalize(a)).collect();
+            for alias in &aliases {
+                fields.push(("alias", alias.as_str(), 60));
+            }
+            let birth_place = person.birth_place.as_deref().map(normalize);
+            let birth_date = person.birth_date.as_deref().map(normalize);
+            let death_date = person.death_date.as_deref().map(normalize);
+            let death_place = person.death_place.as_deref().map(normalize);
+            let sex = person.sex.as_deref().map(normalize);
+            for (label, value, weight) in [
+                ("birth place", &birth_place, 40),
+                ("birth date", &birth_date, 38),
+                ("death date", &death_date, 36),
+                ("death place", &death_place, 34),
+                ("sex", &sex, 20),
+            ] {
+                if let Some(value) = value {
+                    fields.push((label, value.as_str(), weight));
+                }
+            }
+            if let Some(relatives) = family.get(person.id.as_str()) {
+                for (role, name, weight) in relatives {
+                    fields.push((*role, name.as_str(), *weight));
+                }
+            }
+            let mut score = 0;
+            let mut reasons = Vec::new();
+            for term in &terms {
+                let (reason, _, weight) = fields
+                    .iter()
+                    .find(|(_, value, _)| token_match(value, &[*term]))?;
+                score += weight;
+                if !reasons.contains(reason) {
+                    reasons.push(*reason);
+                }
+            }
+            Some(SearchResult {
+                person,
+                reason: reasons.join(" + "),
+                score,
+            })
+        })
+        .collect();
+    results.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.person.name.cmp(&b.person.name))
+            .then_with(|| a.person.id.cmp(&b.person.id))
+    });
+    results
+}
