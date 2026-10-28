@@ -1,7 +1,6 @@
 //! Minimal GEDCOM 5.5.1 reader: enough to import people and parent/child
-//! links and spouse relationships into an Echelon database. Not a full GEDCOM implementation — we read
-//! INDI name/sex/birth/death and FAM husband/wife/child relationships, and
-//! ignore everything else (sources, notes, events we don't model yet).
+//! links, life events, and sources into an Echelon database. This is not a full
+//! GEDCOM implementation; unsupported record types and tags are ignored.
 
 /// A person parsed from an INDI record, keyed by its GEDCOM cross-reference id.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -22,6 +21,25 @@ pub struct GedcomTree {
     pub people: Vec<GedcomPerson>,
     pub links: Vec<(String, String)>,
     pub marriages: Vec<GedcomMarriage>,
+    pub events: Vec<GedcomEvent>,
+    pub sources: Vec<GedcomSource>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GedcomEvent {
+    pub person: String,
+    pub partner: Option<String>,
+    pub kind: String,
+    pub date: Option<String>,
+    pub place: Option<String>,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GedcomSource {
+    pub xref: String,
+    pub title: String,
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -30,6 +48,7 @@ pub struct GedcomMarriage {
     pub second: String,
     pub date: Option<String>,
     pub place: Option<String>,
+    pub source: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -102,6 +121,7 @@ enum Event {
     None,
     Birth,
     Death,
+    Other(usize),
 }
 
 /// Parse GEDCOM text into a tree of people and links.
@@ -109,8 +129,10 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
     let mut people: Vec<GedcomPerson> = Vec::new();
     let mut links: Vec<(String, String)> = Vec::new();
     let mut marriages = Vec::new();
+    let mut events: Vec<GedcomEvent> = Vec::new();
     let mut marriage_date = None;
     let mut marriage_place = None;
+    let mut marriage_source = None;
     let mut in_marriage = false;
     let mut in_family = false;
 
@@ -126,17 +148,20 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                         links: &mut Vec<(String, String)>,
                         marriages: &mut Vec<GedcomMarriage>,
                         date: &mut Option<String>,
-                        place: &mut Option<String>| {
+                        place: &mut Option<String>,
+                        source: &mut Option<String>| {
         if parents.len() == 2 && parents[0] != parents[1] {
             marriages.push(GedcomMarriage {
                 first: parents[0].clone(),
                 second: parents[1].clone(),
                 date: date.take(),
                 place: place.take(),
+                source: source.take(),
             });
         }
         *date = None;
         *place = None;
+        *source = None;
         for parent in parents.iter() {
             for child in children.iter() {
                 links.push((parent.clone(), child.clone()));
@@ -160,6 +185,7 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                 &mut marriages,
                 &mut marriage_date,
                 &mut marriage_place,
+                &mut marriage_source,
             );
             in_family = line.tag == "FAM";
             in_marriage = false;
@@ -203,17 +229,51 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                 }
                 (1, "BIRT") => event = Event::Birth,
                 (1, "DEAT") => event = Event::Death,
-                (1, _) => event = Event::None,
+                (1, "FAMC" | "FAMS" | "NOTE" | "CHAN" | "RFN" | "RIN" | "SOUR") => {
+                    event = Event::None
+                }
+                (1, tag) => {
+                    let kind = if tag == "EVEN" { "Event" } else { tag };
+                    events.push(GedcomEvent {
+                        person: person.xref.clone(),
+                        kind: kind.to_owned(),
+                        ..Default::default()
+                    });
+                    event = Event::Other(events.len() - 1);
+                }
                 (2, "DATE") => match event {
                     Event::Birth => person.birth_date = line.value.map(str::to_owned),
                     Event::Death => person.death_date = line.value.map(str::to_owned),
+                    Event::Other(index) => events[index].date = line.value.map(str::to_owned),
                     Event::None => {}
                 },
                 (2, "PLAC") => match event {
                     Event::Birth => person.birth_place = line.value.map(str::to_owned),
                     Event::Death => person.death_place = line.value.map(str::to_owned),
+                    Event::Other(index) => events[index].place = line.value.map(str::to_owned),
                     Event::None => {}
                 },
+                (2, "TYPE") => {
+                    if let Event::Other(index) = event {
+                        events[index].kind = line.value.unwrap_or("Event").to_owned();
+                    }
+                }
+                (2, "SOUR") => {
+                    if let Event::Other(index) = event {
+                        events[index].source = line
+                            .xref
+                            .map(str::to_owned)
+                            .or_else(|| line.value.map(|value| value.trim_matches('@').to_owned()));
+                    }
+                }
+                (2, "ASSO") => {
+                    if let Event::Other(index) = event {
+                        events[index].partner = line
+                            .xref
+                            .map(str::to_owned)
+                            .or_else(|| line.value.map(|value| value.trim_matches('@').to_owned()));
+                    }
+                }
                 _ => {}
             }
         } else if in_family {
@@ -224,6 +284,12 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                 match line.tag {
                     "DATE" => marriage_date = line.value.map(str::to_owned),
                     "PLAC" => marriage_place = line.value.map(str::to_owned),
+                    "SOUR" => {
+                        marriage_source = line
+                            .xref
+                            .map(str::to_owned)
+                            .or_else(|| line.value.map(|value| value.trim_matches('@').to_owned()))
+                    }
                     _ => {}
                 }
             }
@@ -252,15 +318,47 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
         &mut marriages,
         &mut marriage_date,
         &mut marriage_place,
+        &mut marriage_source,
     );
 
     if people.is_empty() {
         return Err(GedcomError::NoPeople);
     }
+    let mut sources: Vec<GedcomSource> = Vec::new();
+    let mut source_index = None;
+    for raw in text.lines() {
+        let Some(line) = parse_line(raw) else {
+            continue;
+        };
+        if line.level == 0 {
+            source_index = if line.tag == "SOUR" {
+                line.xref.map(|xref| {
+                    sources.push(GedcomSource {
+                        xref: xref.to_owned(),
+                        ..Default::default()
+                    });
+                    sources.len() - 1
+                })
+            } else {
+                None
+            };
+        } else if let Some(index) = source_index {
+            match (line.level, line.tag) {
+                (1, "TITL") => sources[index].title = line.value.unwrap_or_default().to_owned(),
+                (1, "TEXT") => sources[index].detail = line.value.map(str::to_owned),
+                (1, "NOTE") if sources[index].detail.is_none() => {
+                    sources[index].detail = line.value.map(str::to_owned)
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(GedcomTree {
         people,
         links,
         marriages,
+        events,
+        sources,
     })
 }
 
@@ -310,6 +408,17 @@ pub fn write_with_marriages(
     links: &[(String, String)],
     marriages: &[crate::Event],
 ) -> String {
+    write_with_data(people, links, marriages, &[], &[])
+}
+
+/// Serialize people, relationships, life events, and source citations.
+pub fn write_with_data(
+    people: &[crate::Person],
+    links: &[(String, String)],
+    marriages: &[crate::Event],
+    events: &[crate::Event],
+    sources: &[crate::Source],
+) -> String {
     use std::collections::BTreeMap;
 
     let sex_of: std::collections::HashMap<&str, &str> = people
@@ -317,6 +426,8 @@ pub fn write_with_marriages(
         .filter_map(|p| p.sex.as_deref().map(|s| (p.id.as_str(), s)))
         .collect();
     let valid_ids: std::collections::HashSet<&str> = people.iter().map(|p| p.id.as_str()).collect();
+    let valid_sources: std::collections::HashSet<&str> =
+        sources.iter().map(|s| s.id.as_str()).collect();
 
     // Group children by their sorted set of parents.
     let mut parents_of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -390,6 +501,61 @@ pub fn write_with_marriages(
         }
         write_event(&mut out, "BIRT", &person.birth_date, &person.birth_place);
         write_event(&mut out, "DEAT", &person.death_date, &person.death_place);
+        for event in events
+            .iter()
+            .filter(|event| event.person == id && !is_marriage(event))
+        {
+            let kind = event.kind.trim();
+            if kind.is_empty() {
+                continue;
+            }
+            let tag = if kind.len() <= 4 && kind.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                kind.to_ascii_uppercase()
+            } else {
+                "EVEN".to_owned()
+            };
+            out.push_str(&format!(
+                "1 {tag}{}\n",
+                if event.date.is_none() && event.place.is_none() && tag != "EVEN" {
+                    " Y"
+                } else {
+                    ""
+                }
+            ));
+            if let Some(date) = event
+                .date
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                out.push_str(&format!("2 DATE {date}\n"));
+            }
+            if let Some(place) = event
+                .place
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                out.push_str(&format!("2 PLAC {place}\n"));
+            }
+            if tag == "EVEN" {
+                out.push_str(&format!("2 TYPE {}\n", kind));
+            }
+            if let Some(partner) = event
+                .partner
+                .as_deref()
+                .filter(|partner| valid_ids.contains(partner))
+            {
+                out.push_str(&format!("2 ASSO @{partner}@\n"));
+            }
+            if let Some(source) = event
+                .source
+                .as_deref()
+                .filter(|source| valid_sources.contains(source))
+            {
+                out.push_str(&format!("2 SOUR @{source}@\n"));
+            }
+        }
         if let Some(fam_id) = famc.get(id) {
             out.push_str(&format!("1 FAMC @{fam_id}@\n"));
         }
@@ -433,14 +599,42 @@ pub fn write_with_marriages(
             } else {
                 write_event(&mut out, "MARR", &marriage.date, &marriage.place);
             }
+            if let Some(source) = marriage
+                .source
+                .as_deref()
+                .filter(|source| valid_sources.contains(source))
+            {
+                out.push_str(&format!("2 SOUR @{source}@\n"));
+            }
         }
         for child in children {
             out.push_str(&format!("1 CHIL @{child}@\n"));
         }
     }
 
+    for source in sources {
+        out.push_str(&format!(
+            "0 @{}@ SOUR\n1 TITL {}\n",
+            source.id,
+            source.title.trim()
+        ));
+        if let Some(detail) = source
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty())
+        {
+            out.push_str(&format!("1 TEXT {detail}\n"));
+        }
+    }
     out.push_str("0 TRLR\n");
     out
+}
+
+fn is_marriage(event: &crate::Event) -> bool {
+    event.partner.is_some()
+        && (event.kind.trim().eq_ignore_ascii_case("marriage")
+            || event.kind.trim().eq_ignore_ascii_case("marr"))
 }
 
 fn write_event(out: &mut String, tag: &str, date: &Option<String>, place: &Option<String>) {

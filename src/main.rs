@@ -10,6 +10,20 @@ struct EchelonApp {
     people: Vec<Person>,
     links: Vec<(String, String)>,
     marriages: Vec<echelon::Event>,
+    event_kind: String,
+    event_date: String,
+    event_place: String,
+    event_source: Option<String>,
+    event_source_query: String,
+    event_partner: Option<String>,
+    event_partner_query: PersonPickerState,
+    editing_event: Option<String>,
+    pending_delete_event: Option<String>,
+    editing_source: Option<String>,
+    pending_delete_source: Option<String>,
+    source_title: String,
+    source_detail: String,
+    source_query: String,
     spouse_form_for: Option<String>,
     spouse_suggestions: Vec<(String, usize)>,
     selected_spouse: Option<String>,
@@ -110,6 +124,20 @@ impl EchelonApp {
             people,
             links,
             marriages,
+            event_kind: String::new(),
+            event_date: String::new(),
+            event_place: String::new(),
+            event_source: None,
+            event_source_query: String::new(),
+            event_partner: None,
+            event_partner_query: PersonPickerState::default(),
+            editing_event: None,
+            pending_delete_event: None,
+            editing_source: None,
+            pending_delete_source: None,
+            source_title: String::new(),
+            source_detail: String::new(),
+            source_query: String::new(),
             spouse_form_for: None,
             spouse_suggestions: Vec::new(),
             selected_spouse: None,
@@ -165,6 +193,10 @@ impl EchelonApp {
     fn invalidate_views(&mut self) {
         self.history_details.clear();
         self.spouse_form_for = None;
+        self.editing_event = None;
+        self.pending_delete_event = None;
+        self.editing_source = None;
+        self.pending_delete_source = None;
         self.parent_query.matches = None;
         self.spouse_query.matches = None;
         self.search_cache = None;
@@ -758,12 +790,29 @@ impl EchelonApp {
 
     /// Write the current in-memory people and links out as a GEDCOM file.
     fn export_gedcom_file(&mut self, path: &Path) -> Result<(), String> {
-        let text =
-            echelon::gedcom::write_with_marriages(&self.people, &self.links, &self.marriages);
+        let store = self
+            .store
+            .as_ref()
+            .ok_or("No database is open to export.")?;
+        let events = store
+            .load_events()
+            .map_err(|error| format!("Cannot load events: {error}"))?;
+        let sources = store
+            .load_sources()
+            .map_err(|error| format!("Cannot load sources: {error}"))?;
+        let text = echelon::gedcom::write_with_data(
+            &self.people,
+            &self.links,
+            &self.marriages,
+            &events,
+            &sources,
+        );
         std::fs::write(path, text).map_err(|error| format!("Cannot write file: {error}"))?;
         self.notice = format!(
-            "Exported {} people to {}.",
+            "Exported {} people, {} events and {} sources to {}.",
             self.people.len(),
+            events.len(),
+            sources.len(),
             path.display()
         );
         Ok(())
@@ -928,6 +977,8 @@ impl EchelonApp {
 
         if let Some(id) = clicked {
             self.selected_id = Some(id);
+            self.editing_event = None;
+            self.pending_delete_event = None;
             self.new_alias.clear();
             self.selected_parent = None;
             self.editing_id = None;
@@ -1105,6 +1156,8 @@ impl EchelonApp {
         }
         if let Some(id) = navigate {
             self.selected_id = Some(id);
+            self.editing_event = None;
+            self.pending_delete_event = None;
             self.new_alias.clear();
             self.selected_parent = None;
             self.editing_id = None;
@@ -1262,10 +1315,32 @@ impl EchelonApp {
             );
         });
         ui.add_space(14.0);
+        let (profile_events, sources) = self
+            .store
+            .as_ref()
+            .map(|store| {
+                let events = store
+                    .load_events()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|event| {
+                        event.person == person.id
+                            || event.partner.as_deref() == Some(person.id.as_str())
+                    })
+                    .collect::<Vec<_>>();
+                (events, store.load_sources().unwrap_or_default())
+            })
+            .unwrap_or_default();
+        let mut add_event = false;
+        let mut add_source = false;
+        let mut delete_event = None;
+        let mut save_event = None;
+        let mut save_source = None;
+        let mut delete_source = None;
         ui.columns(2, |columns| {
             card_frame(pal).show(&mut columns[0], |ui| {
                 ui.set_width(ui.available_width());
-                ui.set_min_height(105.0);
+                ui.set_min_height(230.0);
                 ui.heading("Life events");
                 ui.add_space(10.0);
                 for (label, date, place) in [
@@ -1281,19 +1356,317 @@ impl EchelonApp {
                             .join(" · ")
                     ));
                 }
+                for event in &profile_events {
+                    let other = event
+                        .partner
+                        .as_ref()
+                        .and_then(|id| self.people.iter().find(|p| &p.id == id));
+                    ui.horizontal_wrapped(|ui| {
+                        let mut description = event.kind.clone();
+                        if let Some(date) = &event.date {
+                            description.push_str(&format!(" · {date}"));
+                        }
+                        if let Some(place) = &event.place {
+                            description.push_str(&format!(" · {place}"));
+                        }
+                        ui.label(description);
+                        if let Some(other) = other {
+                            if ui.link(format!("with {}", other.name)).clicked() {
+                                navigate = Some(other.id.clone());
+                            }
+                        }
+                        if event.kind.trim().eq_ignore_ascii_case("marriage")
+                            || event.kind.trim().eq_ignore_ascii_case("marr")
+                        {
+                            ui.small("Manage in Spouses & marriage");
+                        } else {
+                            if ui.small_button("Edit").clicked() {
+                                self.editing_event = Some(event.id.clone());
+                                self.event_kind = event.kind.clone();
+                                self.event_date = event.date.clone().unwrap_or_default();
+                                self.event_place = event.place.clone().unwrap_or_default();
+                                self.event_source = event.source.clone();
+                                self.event_partner = event.partner.clone();
+                            }
+                            if ui.small_button("Remove…").clicked() {
+                                self.pending_delete_event = Some(event.id.clone());
+                            }
+                        }
+                    });
+                    if self.editing_event.as_deref() == Some(event.id.as_str()) {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.event_kind)
+                                    .hint_text("Event type"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.event_date).hint_text("Date"),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.event_place)
+                                    .hint_text("Place"),
+                            );
+                            source_picker(ui, ("edit_event_source", &event.id), &sources, &mut self.event_source, &mut self.event_source_query);
+                        });
+                        let excluded = std::collections::HashSet::from([event.person.as_str()]);
+                        ui.horizontal(|ui| {
+                            ui.label("Other person (optional)");
+                            person_picker(
+                                ui,
+                                ("edit_event_partner", &event.id),
+                                &self.people,
+                                &excluded,
+                                &mut self.event_partner,
+                                &mut self.event_partner_query,
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("Save event").clicked() {
+                                save_event = Some(event.id.clone());
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                self.editing_event = None;
+                            }
+                        });
+                    }
+                    if self.pending_delete_event.as_deref() == Some(event.id.as_str()) {
+                        ui.label("Remove this event and its source citation? You can undo this in Recent edits.");
+                        ui.horizontal(|ui| {
+                            if ui.button("Confirm remove event").clicked() { delete_event = Some(event.id.clone()); }
+                            if ui.small_button("Keep event").clicked() { self.pending_delete_event = None; }
+                        });
+                    }
+                    if let Some(source_id) = &event.source {
+                        if let Some(source) = sources.iter().find(|source| &source.id == source_id)
+                        {
+                            ui.small(format!("  Source: {}", source.title));
+                        }
+                    }
+                }
+                if self.editing_event.is_none() {
+                    ui.separator();
+                    ui.label(egui::RichText::new("Add life event").strong());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.event_kind)
+                                .hint_text("Type (baptism, census…)")
+                                .desired_width(145.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.event_date)
+                                .hint_text("Date")
+                                .desired_width(110.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.event_place)
+                                .hint_text("Place (optional)")
+                                .desired_width(160.0),
+                        );
+                        source_picker(ui, "event_source_picker", &sources, &mut self.event_source, &mut self.event_source_query);
+                    });
+                    let excluded = std::collections::HashSet::from([person.id.as_str()]);
+                    ui.horizontal(|ui| {
+                        ui.label("Other person (optional)");
+                        person_picker(
+                            ui,
+                            ("new_event_partner", &person.id),
+                            &self.people,
+                            &excluded,
+                            &mut self.event_partner,
+                            &mut self.event_partner_query,
+                        );
+                    });
+                    if ui
+                        .add_enabled(self.store.is_some(), egui::Button::new("Add event"))
+                        .clicked()
+                    {
+                        add_event = true;
+                    }
+                }
             });
             card_frame(pal).show(&mut columns[1], |ui| {
                 ui.set_width(ui.available_width());
-                ui.set_min_height(105.0);
+                ui.set_min_height(230.0);
                 ui.heading("Research");
                 ui.add_space(10.0);
-                ui.label(egui::RichText::new("Sources and evidence").color(pal.muted));
-                ui.small("Source editing is not yet available.");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.source_query)
+                        .hint_text("Filter sources by title or details…")
+                        .desired_width(ui.available_width()),
+                );
+                let source_filter = self.source_query.trim().to_lowercase();
+                let matching_sources: Vec<_> = sources
+                    .iter()
+                    .filter(|source| {
+                        source_filter.is_empty()
+                            || source.title.to_lowercase().contains(&source_filter)
+                            || source
+                                .detail
+                                .as_deref()
+                                .is_some_and(|detail| detail.to_lowercase().contains(&source_filter))
+                    })
+                    .collect();
+                egui::ScrollArea::vertical()
+                    .id_salt("research_source_list")
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                for source in matching_sources {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&source.title).strong());
+                        if ui.small_button("Edit").clicked() {
+                            self.editing_source = Some(source.id.clone());
+                            self.source_title = source.title.clone();
+                            self.source_detail = source.detail.clone().unwrap_or_default();
+                        }
+                        if ui.small_button("Remove").clicked() {
+                            self.pending_delete_source = Some(source.id.clone());
+                        }
+                    });
+                    if self.editing_source.as_deref() == Some(source.id.as_str()) {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.source_title)
+                                .hint_text("Source title"),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.source_detail)
+                                .hint_text("Page, URL, repository"),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Save source").clicked() {
+                                save_source = Some(source.id.clone());
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                self.editing_source = None;
+                            }
+                        });
+                    } else if let Some(detail) = &source.detail {
+                        ui.small(detail);
+                    }
+                    if self.pending_delete_source.as_deref() == Some(source.id.as_str()) {
+                        ui.label(
+                            "Remove this source? Events keep their details but lose this citation.",
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Confirm remove source").clicked() {
+                                delete_source = Some(source.id.clone());
+                            }
+                            if ui.small_button("Keep source").clicked() {
+                                self.pending_delete_source = None;
+                            }
+                        });
+                    }
+                }
+                    });
+                if self.editing_source.is_none() {
+                    ui.separator();
+                    ui.label(egui::RichText::new("Add source").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.source_title)
+                            .hint_text("Title (book, record, archive…)")
+                            .desired_width(ui.available_width()),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.source_detail)
+                            .hint_text("Page, URL, repository (optional)")
+                            .desired_width(ui.available_width()),
+                    );
+                    if ui
+                        .add_enabled(self.store.is_some(), egui::Button::new("Add source"))
+                        .clicked()
+                    {
+                        add_source = true;
+                    }
+                }
             });
         });
+        if let Some(store) = self.store.as_mut() {
+            if add_event {
+                match store.add_event(
+                    &self.event_kind,
+                    &person.id,
+                    self.event_partner.as_deref(),
+                    Some(&self.event_date),
+                    Some(&self.event_place),
+                    self.event_source.as_deref(),
+                ) {
+                    Ok(_) => {
+                        self.event_kind.clear();
+                        self.event_date.clear();
+                        self.event_place.clear();
+                        self.event_partner = None;
+                        self.event_partner_query.clear();
+                        self.event_source = None;
+                        self.notice = "Life event added.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not add event: {error}"),
+                }
+            }
+            if add_source {
+                match store.add_source(&self.source_title, Some(&self.source_detail)) {
+                    Ok(_) => {
+                        self.source_title.clear();
+                        self.source_detail.clear();
+                        self.notice = "Source added.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not add source: {error}"),
+                }
+            }
+            if let Some(id) = delete_event {
+                match store.delete_event(&id) {
+                    Ok(()) => {
+                        self.pending_delete_event = None;
+                        self.notice = "Life event removed.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not remove event: {error}"),
+                }
+            }
+            if let Some(id) = save_event {
+                match store.update_event(
+                    &id,
+                    &self.event_kind,
+                    self.event_partner.as_deref(),
+                    Some(&self.event_date),
+                    Some(&self.event_place),
+                    self.event_source.as_deref(),
+                ) {
+                    Ok(()) => {
+                        self.editing_event = None;
+                        self.notice = "Life event updated.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not update event: {error}"),
+                }
+            }
+            if let Some(id) = save_source {
+                match store.update_source(&id, &self.source_title, Some(&self.source_detail)) {
+                    Ok(_) => {
+                        self.editing_source = None;
+                        self.notice = "Source updated.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not update source: {error}"),
+                }
+            }
+            if let Some(id) = delete_source {
+                match store.delete_source(&id) {
+                    Ok(()) => {
+                        self.pending_delete_source = None;
+                        if self.event_source.as_deref() == Some(id.as_str()) {
+                            self.event_source = None;
+                        }
+                        self.notice = "Source removed; event citations were cleared.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not remove source: {error}"),
+                }
+            }
+        }
         if let Some(id) = navigate {
             self.selected_id = Some(id);
             self.editing_id = None;
+            self.editing_event = None;
+            self.pending_delete_event = None;
             self.new_alias.clear();
             self.selected_parent = None;
             self.pending_unlink = None;
@@ -2093,6 +2466,8 @@ impl EchelonApp {
                                         .clicked()
                                     {
                                         self.selected_id = Some(person.id.clone());
+                                        self.editing_event = None;
+                                        self.pending_delete_event = None;
                                         self.new_alias.clear();
                                         self.selected_parent = None;
                                         self.editing_id = None;
@@ -2299,6 +2674,8 @@ impl EchelonApp {
                                     ui.horizontal(|ui| {
                                         if ui.link(format!("{} · {}", relative.name, id)).clicked() {
                                             self.selected_id = Some(id.clone());
+                                            self.editing_event = None;
+                                            self.pending_delete_event = None;
                                             self.new_alias.clear();
                                             self.selected_parent = None;
                                             self.editing_id = None;
@@ -2498,6 +2875,69 @@ fn person_picker(
             });
         })
         .response
+}
+
+fn source_picker(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    sources: &[echelon::Source],
+    selected: &mut Option<String>,
+    query: &mut String,
+) {
+    let salt = egui::Id::new(id_salt);
+    let id = ui.make_persistent_id(egui::Id::new(salt));
+    let label = selected
+        .as_ref()
+        .and_then(|id| sources.iter().find(|source| &source.id == id))
+        .map(|source| source.title.as_str())
+        .unwrap_or("No source");
+    let was_open = egui::ComboBox::is_open(ui.ctx(), id);
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(label)
+        .width(300.0)
+        .height(320.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show_ui(ui, |ui| {
+            let filter = ui.add(
+                egui::TextEdit::singleline(query)
+                    .id(id.with("filter"))
+                    .hint_text("Search source title or details…")
+                    .desired_width(280.0),
+            );
+            if !was_open {
+                filter.request_focus();
+            }
+            ui.selectable_value(selected, None, "No source");
+            let needle = query.trim().to_lowercase();
+            let matches: Vec<_> = sources
+                .iter()
+                .filter(|source| {
+                    needle.is_empty()
+                        || source.title.to_lowercase().contains(&needle)
+                        || source
+                            .detail
+                            .as_deref()
+                            .is_some_and(|detail| detail.to_lowercase().contains(&needle))
+                })
+                .collect();
+            ui.small(format!("{} matching sources", matches.len()));
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    for source in matches {
+                        if ui
+                            .selectable_label(
+                                selected.as_deref() == Some(source.id.as_str()),
+                                &source.title,
+                            )
+                            .clicked()
+                        {
+                            *selected = Some(source.id.clone());
+                            ui.close();
+                        }
+                    }
+                });
+        });
 }
 
 /// Compact "b.1900–d.1970" style lifespan from whatever date text is recorded,

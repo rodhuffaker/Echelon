@@ -264,6 +264,8 @@ impl Store {
         let tx = store.connection.savepoint()?;
         let mut id_of: std::collections::HashMap<&str, i64> =
             std::collections::HashMap::with_capacity(tree.people.len());
+        let mut source_id_of: std::collections::HashMap<&str, i64> =
+            std::collections::HashMap::with_capacity(tree.sources.len());
         for person in &tree.people {
             let name = person.name.trim();
             let name = if name.is_empty() { "Unknown" } else { name };
@@ -304,17 +306,35 @@ impl Store {
                 }
             }
         }
+        for source in &tree.sources {
+            tx.execute(
+                "INSERT INTO source(title, detail) VALUES (?1, ?2)",
+                params![if source.title.trim().is_empty() { "Untitled source" } else { source.title.trim() }, clean_optional(source.detail.as_deref())],
+            )?;
+            source_id_of.insert(source.xref.as_str(), tx.last_insert_rowid());
+        }
         for marriage in &tree.marriages {
             if let (Some(&person), Some(&partner)) = (
                 id_of.get(marriage.first.as_str()),
                 id_of.get(marriage.second.as_str()),
             ) {
                 if person != partner {
+                    let source_id = marriage.source.as_deref().and_then(|xref| source_id_of.get(xref).copied());
                     tx.execute(
-                        "INSERT INTO event(kind, person_id, partner_id, date, place) VALUES ('Marriage', ?1, ?2, ?3, ?4)",
-                        params![person, partner, clean_optional(marriage.date.as_deref()), clean_optional(marriage.place.as_deref())],
+                        "INSERT INTO event(kind, person_id, partner_id, date, place, source_id) VALUES ('Marriage', ?1, ?2, ?3, ?4, ?5)",
+                        params![person, partner, clean_optional(marriage.date.as_deref()), clean_optional(marriage.place.as_deref()), source_id],
                     )?;
                 }
+            }
+        }
+        for event in &tree.events {
+            if let Some(&person_id) = id_of.get(event.person.as_str()) {
+                let partner_id = event.partner.as_deref().and_then(|xref| id_of.get(xref).copied()).filter(|id| *id != person_id);
+                let source_id = event.source.as_deref().and_then(|xref| source_id_of.get(xref).copied());
+                tx.execute(
+                    "INSERT INTO event(kind, person_id, partner_id, date, place, source_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![event.kind.trim(), person_id, partner_id, clean_optional(event.date.as_deref()), clean_optional(event.place.as_deref()), source_id],
+                )?;
             }
         }
         tx.commit()?;

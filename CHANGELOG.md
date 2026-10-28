@@ -3,6 +3,15 @@
 ## Unreleased
 
 ### Added
+- GEDCOM import/export for individual life events, associated people, source
+  records, and event citations.
+- Research panel source filter across titles and source details.
+- Searchable source selector for event citations.
+- Profile dashboard controls for adding life events and sources, citing a
+  source on a new event, reviewing a person's events and citations, editing
+  events from either linked profile, editing sources, linking an event to
+  another person with clickable profile navigation, and removing records with
+  confirmation and source citation cleanup.
 - Recent edits view showing all retained actions, timestamps, affected people,
   before/after details and Applied/Undone status. Undo/redo through a chosen entry
   runs atomically; schema v6 preserves older undo history during migration.
