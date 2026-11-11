@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- Export the selected ancestor/descendant tree as a theme-matched, scalable SVG
+  image, using the file browser to choose its destination.
 - GEDCOM import/export for individual life events, associated people, source
   records, and event citations.
 - Research panel source filter across titles and source details.

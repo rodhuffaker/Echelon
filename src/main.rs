@@ -62,6 +62,7 @@ struct EchelonApp {
     pending_switch: Option<(std::path::PathBuf, bool)>,
     pending_import: Option<std::path::PathBuf>,
     export_name: String,
+    tree_export_name: String,
     picker_task: Option<PickerTab>,
     picker_location: String,
     picker_location_error: Option<String>,
@@ -85,6 +86,7 @@ enum PickerTab {
     New,
     Import,
     Export,
+    ExportTree,
     Backups,
 }
 
@@ -95,6 +97,7 @@ impl PickerTab {
             Self::New => "Create database",
             Self::Import => "Import GEDCOM",
             Self::Export => "Export GEDCOM",
+            Self::ExportTree => "Export family tree",
             Self::Backups => "Backups",
         }
     }
@@ -179,6 +182,7 @@ impl EchelonApp {
             pending_switch: None,
             pending_import: None,
             export_name: "echelon-export.ged".to_owned(),
+            tree_export_name: "family-tree.svg".to_owned(),
             picker_task: None,
             picker_location: String::new(),
             picker_location_error: None,
@@ -818,6 +822,94 @@ impl EchelonApp {
         Ok(())
     }
 
+    fn export_tree_svg(&mut self, path: &Path, focus: &str) -> Result<(), String> {
+        let lay = echelon::tree::layout(&self.links, focus, 4, 4);
+        if lay.nodes.is_empty() {
+            return Err("There is no family tree to export.".into());
+        }
+        let pal = Palette::by_name(&self.theme_name);
+        let (col_w, row_h, box_w, box_h, pad) =
+            (210.0_f64, 66.0_f64, 182.0_f64, 50.0_f64, 16.0_f64);
+        let min_col = lay.nodes.iter().map(|n| n.col).min().unwrap_or(0);
+        let max_col = lay.nodes.iter().map(|n| n.col).max().unwrap_or(0);
+        let min_row = lay
+            .nodes
+            .iter()
+            .map(|n| n.row)
+            .fold(f64::INFINITY, f64::min);
+        let max_row = lay
+            .nodes
+            .iter()
+            .map(|n| n.row)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let width = (max_col - min_col) as f64 * col_w + box_w + pad * 2.0;
+        let height = (max_row - min_row) * row_h + box_h + pad * 2.0;
+        let pos = |col: i32, row: f64| {
+            (
+                pad + (max_col - col) as f64 * col_w,
+                pad + (row - min_row) * row_h,
+            )
+        };
+        let nodes: std::collections::HashMap<&str, (i32, f64)> = lay
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), (n.col, n.row)))
+            .collect();
+        let rgb = |c: egui::Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+        let mut svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" viewBox=\"0 0 {width:.0} {height:.0}\">\n<rect width=\"100%\" height=\"100%\" fill=\"{}\"/>\n",
+            rgb(pal.parchment)
+        );
+        for edge in &lay.edges {
+            if let (Some(&(pc, pr)), Some(&(cc, cr))) = (
+                nodes.get(edge.parent.as_str()),
+                nodes.get(edge.child.as_str()),
+            ) {
+                let (px, py) = pos(pc, pr);
+                let (cx, cy) = pos(cc, cr);
+                let (left, right) = if px <= cx {
+                    ((px, py), (cx, cy))
+                } else {
+                    ((cx, cy), (px, py))
+                };
+                let from_x = left.0 + box_w;
+                let from_y = left.1 + box_h / 2.0;
+                let to_x = right.0;
+                let to_y = right.1 + box_h / 2.0;
+                let mid_x = (from_x + to_x) / 2.0;
+                svg.push_str(&format!("<path d=\"M {from_x:.1} {from_y:.1} H {mid_x:.1} V {to_y:.1} H {to_x:.1}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.5\"/>\n", rgb(pal.hairline)));
+            }
+        }
+        for node in &lay.nodes {
+            let (x, y) = pos(node.col, node.row);
+            let focused = node.id == focus;
+            let fill = if focused { pal.accent } else { pal.card };
+            let text = if focused { pal.on_accent } else { pal.ink };
+            let secondary = if focused { pal.on_accent } else { pal.muted };
+            let (name, years) = self
+                .people
+                .iter()
+                .find(|p| p.id == node.id)
+                .map(|p| (p.name.clone(), short_years(p)))
+                .unwrap_or_else(|| (node.id.clone(), String::new()));
+            let name = truncate(&name, 22);
+            let sub = if years.is_empty() {
+                node.id.clone()
+            } else {
+                format!("{} · {years}", node.id)
+            };
+            svg.push_str(&format!("<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{box_w:.0}\" height=\"{box_h:.0}\" rx=\"8\" fill=\"{}\" stroke=\"{}\"/>\n<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"14\" fill=\"{}\">{}</text>\n<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"11\" fill=\"{}\">{}</text>\n", rgb(fill), rgb(pal.hairline), x + 10.0, y + 20.0, rgb(text), xml_escape(&name), x + 10.0, y + 40.0, rgb(secondary), xml_escape(&truncate(&sub, 26))));
+        }
+        svg.push_str("</svg>\n");
+        std::fs::write(path, svg).map_err(|error| format!("Cannot write SVG: {error}"))?;
+        self.notice = format!(
+            "Exported {} family tree members to {}.",
+            lay.nodes.len(),
+            path.display()
+        );
+        Ok(())
+    }
+
     /// Draw the ancestor/descendant tree centered on the selected person.
     /// Nodes are clickable to re-center; the view scrolls in both directions.
     fn draw_tree_view(&mut self, ui: &mut egui::Ui, pal: Palette) {
@@ -842,10 +934,35 @@ impl EchelonApp {
                 .map(|p| (p.id.clone(), (p.name.clone(), short_years(p))))
                 .collect();
         }
-        let lay = &self.tree_cache.as_ref().unwrap().1;
-        let info = &self.tree_labels;
+        let lay = self.tree_cache.as_ref().unwrap().1.clone();
+        let info = self.tree_labels.clone();
         if lay.nodes.is_empty() {
             ui.label("Nothing to show.");
+            return;
+        }
+        let mut export_clicked = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Four generations each way")
+                    .small()
+                    .color(pal.muted),
+            );
+            if ui.button("Export SVG…").clicked() {
+                export_clicked = true;
+            }
+        });
+        if export_clicked {
+            let stem = Path::new(&self.database_path)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy();
+            self.tree_export_name = format!("{}-tree.svg", stem);
+            self.picker_dir = Path::new(&self.database_path)
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            self.set_database_task(Some(PickerTab::ExportTree));
+            self.view = MainView::Database;
             return;
         }
 
@@ -909,7 +1026,7 @@ impl EchelonApp {
                         let from = egui::pos2(left.x + BOX_W, left.y + BOX_H / 2.0);
                         let to = egui::pos2(right.x, right.y + BOX_H / 2.0);
                         let mid_x = (from.x + to.x) / 2.0;
-                        let stroke = egui::Stroke::new(1.5, pal.hairline);
+                        let stroke = egui::Stroke::new(1.5_f32, pal.hairline);
                         painter.line_segment([from, egui::pos2(mid_x, from.y)], stroke);
                         painter.line_segment(
                             [egui::pos2(mid_x, from.y), egui::pos2(mid_x, to.y)],
@@ -943,7 +1060,7 @@ impl EchelonApp {
                         node_rect,
                         egui::CornerRadius::same(8),
                         fill,
-                        egui::Stroke::new(1.0, pal.hairline),
+                        egui::Stroke::new(1.0_f32, pal.hairline),
                         egui::StrokeKind::Inside,
                     );
                     let (name, years) = info
@@ -1245,7 +1362,7 @@ impl EchelonApp {
                 );
                 let from = r.center_bottom();
                 let to = selected.center_top();
-                let stroke = egui::Stroke::new(2.0, pal.hairline);
+                let stroke = egui::Stroke::new(2.0_f32, pal.hairline);
                 if parent.is_some() {
                     let mid = rect.top() + 124.0;
                     painter.line_segment([from, egui::pos2(from.x, mid)], stroke);
@@ -1296,7 +1413,7 @@ impl EchelonApp {
                 selected,
                 10,
                 pal.accent,
-                egui::Stroke::new(2.0, pal.accent_deep),
+                egui::Stroke::new(2.0_f32, pal.accent_deep),
                 egui::StrokeKind::Inside,
             );
             painter.text(
@@ -1695,6 +1812,7 @@ impl EchelonApp {
         let mut confirmed = false;
         let mut import_confirmed = false;
         let mut export_requested = false;
+        let mut tree_export_requested = false;
         let mut recent_requested = None;
         let mut restore_requested = None;
         let pal = Palette::by_name(&self.theme_name);
@@ -1711,7 +1829,7 @@ impl EchelonApp {
                     );
                     egui::Frame::new()
                         .fill(pal.accent_tint)
-                        .stroke(egui::Stroke::new(1.0, pal.accent_deep))
+                        .stroke(egui::Stroke::new(1.0_f32, pal.accent_deep))
                         .corner_radius(8)
                         .inner_margin(14)
                         .show(ui, |ui| {
@@ -1980,6 +2098,18 @@ impl EchelonApp {
                                 }
                             });
                         }
+                        PickerTab::ExportTree => {
+                            ui.label(egui::RichText::new("Save the selected person's four-generation ancestor and descendant chart as a scalable SVG image.").color(pal.muted));
+                            file_browser(
+                                ui, pal, &mut self.picker_dir, &mut self.picker_location,
+                                &mut self.picker_location_error, |_| false, "No subfolders here.",
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut self.tree_export_name)
+                                    .hint_text("family-tree.svg").desired_width(260.0));
+                                if ui.button("Export SVG").clicked() { tree_export_requested = true; }
+                            });
+                        }
                     }
                 });
             });
@@ -2032,6 +2162,31 @@ impl EchelonApp {
                 };
                 let target = self.picker_dir.join(name);
                 match self.export_gedcom_file(&target) {
+                    Ok(()) => self.set_database_task(None),
+                    Err(error) => self.notice = error,
+                }
+            }
+        }
+        if tree_export_requested {
+            let name = Path::new(self.tree_export_name.trim());
+            if self.tree_export_name.trim().is_empty()
+                || name.components().count() != 1
+                || name.file_name().is_none()
+            {
+                self.notice = "Use a filename with no folder separators for export.".into();
+            } else {
+                let name = if name.extension().is_some() {
+                    name.to_path_buf()
+                } else {
+                    name.with_extension("svg")
+                };
+                let target = self.picker_dir.join(name);
+                let result = self
+                    .selected_id
+                    .clone()
+                    .ok_or_else(|| "Select a person before exporting a tree.".to_owned())
+                    .and_then(|focus| self.export_tree_svg(&target, &focus));
+                match result {
                     Ok(()) => self.set_database_task(None),
                     Err(error) => self.notice = error,
                 }
@@ -3359,43 +3514,43 @@ fn apply_theme(ctx: &egui::Context, pal: Palette) {
     v.extreme_bg_color = pal.card;
     v.faint_bg_color = pal.faint;
     v.hyperlink_color = pal.accent_deep;
-    v.window_stroke = Stroke::new(1.0, pal.hairline);
+    v.window_stroke = Stroke::new(1.0_f32, pal.hairline);
     v.window_corner_radius = CornerRadius::same(10);
     v.selection.bg_fill = pal.accent_soft;
-    v.selection.stroke = Stroke::new(1.0, pal.accent_deep);
+    v.selection.stroke = Stroke::new(1.0_f32, pal.accent_deep);
 
     let r = CornerRadius::same(8);
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = pal.panel;
     w.noninteractive.weak_bg_fill = pal.panel;
-    w.noninteractive.bg_stroke = Stroke::new(1.0, pal.hairline);
-    w.noninteractive.fg_stroke = Stroke::new(1.0, pal.ink);
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.hairline);
+    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.ink);
     w.noninteractive.corner_radius = r;
 
     w.inactive.bg_fill = pal.accent_tint;
     w.inactive.weak_bg_fill = pal.accent_tint;
-    w.inactive.bg_stroke = Stroke::new(1.0, pal.hairline);
-    w.inactive.fg_stroke = Stroke::new(1.0, pal.ink);
+    w.inactive.bg_stroke = Stroke::new(1.0_f32, pal.hairline);
+    w.inactive.fg_stroke = Stroke::new(1.0_f32, pal.ink);
     w.inactive.corner_radius = r;
 
     w.hovered.bg_fill = pal.accent_soft;
     w.hovered.weak_bg_fill = pal.accent_soft;
-    w.hovered.bg_stroke = Stroke::new(1.2, pal.accent);
-    w.hovered.fg_stroke = Stroke::new(1.5, pal.accent_deep);
+    w.hovered.bg_stroke = Stroke::new(1.2_f32, pal.accent);
+    w.hovered.fg_stroke = Stroke::new(1.5_f32, pal.accent_deep);
     w.hovered.corner_radius = r;
     w.hovered.expansion = 1.0;
 
     w.active.bg_fill = pal.accent;
     w.active.weak_bg_fill = pal.accent;
-    w.active.bg_stroke = Stroke::new(1.0, pal.accent_deep);
-    w.active.fg_stroke = Stroke::new(1.5, pal.on_accent);
+    w.active.bg_stroke = Stroke::new(1.0_f32, pal.accent_deep);
+    w.active.fg_stroke = Stroke::new(1.5_f32, pal.on_accent);
     w.active.corner_radius = r;
     w.active.expansion = 1.0;
 
     w.open.bg_fill = pal.accent_tint;
     w.open.weak_bg_fill = pal.accent_tint;
-    w.open.bg_stroke = Stroke::new(1.0, pal.accent);
-    w.open.fg_stroke = Stroke::new(1.0, pal.ink);
+    w.open.bg_stroke = Stroke::new(1.0_f32, pal.accent);
+    w.open.fg_stroke = Stroke::new(1.0_f32, pal.ink);
     w.open.corner_radius = r;
 
     style.visuals = v;
@@ -3447,7 +3602,7 @@ fn theme_swatch(ui: &mut egui::Ui, theme: Palette, border: egui::Color32) {
     painter.rect_stroke(
         rect,
         radius,
-        egui::Stroke::new(1.0, border),
+        egui::Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
 }
@@ -3456,6 +3611,15 @@ fn person_id_num(id: &str) -> i64 {
     id.strip_prefix('I')
         .and_then(|n| n.parse::<i64>().ok())
         .unwrap_or(i64::MAX)
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 fn save_theme(path: &Path, name: &str) -> std::io::Result<()> {
