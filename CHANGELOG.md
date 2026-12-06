@@ -37,6 +37,10 @@
   editable in the GUI.
 
 ### Changed
+- Reorganized the Profile view into Overview, Family, Timeline, and Sources
+  tabs (previously everything rendered in one long scroll), with a header
+  summary line (parents, spouse, child count). Renamed the sources panel from
+  "Research" to "Sources" to match what it manages.
 - Restored cursor resizing on all edges and corners of the themed window.
 - Removed the default Open database browser. Browse beside Recent databases opens
   it on demand, while Create/Import/Export remain compact actions below recents.

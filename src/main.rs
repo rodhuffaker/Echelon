@@ -56,6 +56,7 @@ struct EchelonApp {
     theme_path: Option<std::path::PathBuf>,
     theme_name: String,
     view: MainView,
+    profile_tab: ProfileTab,
     history_details: std::collections::HashMap<i64, Vec<String>>,
     picker_dir: std::path::PathBuf,
     picker_new_name: String,
@@ -78,6 +79,14 @@ enum MainView {
     Profile,
     Tree,
     RecentEdits,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileTab {
+    Overview,
+    Family,
+    Timeline,
+    Sources,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +182,7 @@ impl EchelonApp {
             theme_path: None,
             theme_name: Palette::default_theme().name.to_string(),
             view: MainView::Profile,
+            profile_tab: ProfileTab::Overview,
             history_details: std::collections::HashMap::new(),
             picker_dir: path
                 .parent()
@@ -206,6 +216,20 @@ impl EchelonApp {
         self.search_cache = None;
         self.tree_cache = None;
         self.tree_labels.clear();
+    }
+
+    // Shared by every place the user navigates to a (possibly different) person:
+    // the People sidebar, spouse/parent/child links, and event partner links.
+    fn select_person(&mut self, id: String) {
+        self.selected_id = Some(id);
+        self.editing_event = None;
+        self.pending_delete_event = None;
+        self.new_alias.clear();
+        self.selected_parent = None;
+        self.editing_id = None;
+        self.pending_unlink = None;
+        self.pending_delete = None;
+        self.profile_tab = ProfileTab::Overview;
     }
 
     fn refresh_search(&mut self) {
@@ -314,6 +338,7 @@ impl EchelonApp {
                 self.pending_delete = None;
                 self.pending_unlink = None;
                 self.pending_marriage_unlink = None;
+                self.profile_tab = ProfileTab::Overview;
                 self.pending_import = None;
                 self.pending_switch = None;
                 self.new_alias.clear();
@@ -716,6 +741,7 @@ impl EchelonApp {
         self.editing_id = None;
         self.pending_unlink = None;
         self.pending_delete = None;
+        self.profile_tab = ProfileTab::Overview;
         self.new_name.clear();
         self.new_place.clear();
         self.new_sex.clear();
@@ -1272,14 +1298,7 @@ impl EchelonApp {
             self.confirm_marriage_unlink();
         }
         if let Some(id) = navigate {
-            self.selected_id = Some(id);
-            self.editing_event = None;
-            self.pending_delete_event = None;
-            self.new_alias.clear();
-            self.selected_parent = None;
-            self.editing_id = None;
-            self.pending_unlink = None;
-            self.pending_delete = None;
+            self.select_person(id);
         }
     }
 
@@ -1299,6 +1318,19 @@ impl EchelonApp {
             }
             return;
         };
+        self.draw_profile_header(ui, pal, &person);
+        ui.add_space(14.0);
+        self.draw_profile_tab_bar(ui, pal);
+        ui.add_space(10.0);
+        match self.profile_tab {
+            ProfileTab::Overview => self.draw_profile_overview(ui, pal, &person),
+            ProfileTab::Family => self.draw_profile_family(ui, pal, &person),
+            ProfileTab::Timeline => self.draw_profile_timeline(ui, pal, &person),
+            ProfileTab::Sources => self.draw_profile_sources(ui, pal),
+        }
+    }
+
+    fn draw_profile_header(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
         card_frame(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
@@ -1313,16 +1345,176 @@ impl EchelonApp {
                     .size(18.0)
                     .color(pal.muted),
             );
-            ui.add_space(12.0);
-            ui.separator();
-            ui.label(
-                egui::RichText::new("Family")
-                    .strong()
-                    .color(pal.accent_deep),
-            );
+            let parents: Vec<&Person> = self
+                .cached_parents(&person.id)
+                .iter()
+                .filter_map(|id| self.people.iter().find(|p| &p.id == id))
+                .collect();
+            let child_count = self.cached_children(&person.id).len();
+            let spouse_names: Vec<&str> = self
+                .marriages
+                .iter()
+                .filter_map(|marriage| {
+                    let spouse_id = if marriage.person == person.id {
+                        marriage.partner.as_deref()
+                    } else if marriage.partner.as_deref() == Some(person.id.as_str()) {
+                        Some(marriage.person.as_str())
+                    } else {
+                        None
+                    };
+                    spouse_id.and_then(|id| self.people.iter().find(|p| p.id == id))
+                })
+                .map(|p| p.name.as_str())
+                .collect();
+            let mut parts = Vec::new();
+            for parent in &parents {
+                let label = match parent.sex.as_deref() {
+                    Some("Male") => "Father",
+                    Some("Female") => "Mother",
+                    _ => "Parent",
+                };
+                parts.push(format!("{label}: {}", parent.name));
+            }
+            if !spouse_names.is_empty() {
+                parts.push(format!("Spouse: {}", spouse_names.join(", ")));
+            }
+            if child_count > 0 {
+                parts.push(format!(
+                    "{child_count} {}",
+                    if child_count == 1 { "child" } else { "children" }
+                ));
+            }
+            if !parts.is_empty() {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(parts.join("   ·   ")).color(pal.muted));
+            }
         });
-        ui.add_space(14.0);
-        self.draw_spouses(ui, pal, &person);
+    }
+
+    fn draw_profile_tab_bar(&mut self, ui: &mut egui::Ui, _pal: Palette) {
+        ui.horizontal_wrapped(|ui| {
+            for (tab, label) in [
+                (ProfileTab::Overview, "Overview"),
+                (ProfileTab::Family, "Family"),
+                (ProfileTab::Timeline, "Timeline"),
+                (ProfileTab::Sources, "Sources"),
+            ] {
+                if ui.selectable_label(self.profile_tab == tab, label).clicked() {
+                    self.profile_tab = tab;
+                }
+            }
+        });
+        ui.separator();
+    }
+
+    fn draw_profile_overview(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
+        let mut edit_action = None;
+        let mut delete_action = None;
+        let mut save_alias_requested = false;
+        let mut remove_alias_requested = None;
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(format!("Person ID: {}", person.id))
+                    .small()
+                    .color(pal.muted),
+            );
+            if self.editing_id.as_deref() == Some(&person.id) {
+                ui.label("Name");
+                ui.text_edit_singleline(&mut self.edit_name);
+                ui.label("Sex");
+                egui::ComboBox::from_id_salt("sex_picker")
+                    .selected_text(if self.edit_sex.is_empty() {
+                        "Not recorded"
+                    } else {
+                        self.edit_sex.as_str()
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.edit_sex, String::new(), "Not recorded");
+                        ui.selectable_value(&mut self.edit_sex, "Male".into(), "Male");
+                        ui.selectable_value(&mut self.edit_sex, "Female".into(), "Female");
+                    });
+                ui.label("Birth date (as recorded; clear to remove)");
+                ui.text_edit_singleline(&mut self.edit_birth_date);
+                ui.label("Birth place (clear to remove)");
+                ui.text_edit_singleline(&mut self.edit_place);
+                ui.label("Death date (as recorded; clear to remove)");
+                ui.text_edit_singleline(&mut self.edit_death_date);
+                ui.label("Death place (clear to remove)");
+                ui.text_edit_singleline(&mut self.edit_death_place);
+                ui.horizontal(|ui| {
+                    if ui.button("Save changes").clicked() { edit_action = Some("save"); }
+                    if ui.button("Cancel").clicked() { edit_action = Some("cancel"); }
+                });
+            } else {
+                ui.label(format!("Sex: {}", person.sex.as_deref().unwrap_or("Not recorded")));
+                ui.label(format!("Birth: {} · {}", person.birth_date.as_deref().unwrap_or("Date not recorded"), person.birth_place.as_deref().unwrap_or("Place not recorded")));
+                ui.label(format!("Death: {} · {}", person.death_date.as_deref().unwrap_or("Date not recorded"), person.death_place.as_deref().unwrap_or("Place not recorded")));
+                ui.horizontal(|ui| {
+                    if ui.button("Edit person").clicked() {
+                        edit_action = Some("begin");
+                    }
+                    if ui.button("Delete person…").clicked() {
+                        self.pending_delete = Some(person.id.clone());
+                    }
+                });
+                if self.pending_delete.as_deref() == Some(person.id.as_str()) {
+                    ui.add_space(6.0);
+                    ui.colored_label(
+                        pal.accent_deep,
+                        format!(
+                            "Delete {} and all their family links? You can restore this with Undo.",
+                            person.name
+                        ),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Confirm delete").clicked() {
+                            delete_action = Some(true);
+                        }
+                        if ui.button("Keep person").clicked() {
+                            delete_action = Some(false);
+                        }
+                    });
+                }
+            }
+            ui.add_space(14.0);
+            ui.heading("Other names");
+            for alias in &person.aliases {
+                ui.horizontal(|ui| {
+                    ui.label(alias);
+                    if ui.small_button("Remove").clicked() {
+                        remove_alias_requested = Some(alias.clone());
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_alias).hint_text("Nickname or alternate spelling"));
+                if ui.button("Add name").clicked() { save_alias_requested = true; }
+            });
+        });
+        if save_alias_requested {
+            self.save_alias();
+        }
+        if let Some(alias) = remove_alias_requested {
+            self.remove_alias(&alias);
+        }
+        match edit_action {
+            Some("begin") => self.begin_edit(),
+            Some("save") => self.save_edit(),
+            Some("cancel") => self.editing_id = None,
+            _ => {}
+        }
+        if let Some(confirm) = delete_action {
+            if confirm {
+                self.confirm_delete();
+            } else {
+                self.pending_delete = None;
+            }
+        }
+    }
+
+    fn draw_profile_family(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
+        self.draw_spouses(ui, pal, person);
         ui.add_space(14.0);
         let parents: Vec<Person> = self
             .cached_parents(&person.id)
@@ -1432,6 +1624,85 @@ impl EchelonApp {
             );
         });
         ui.add_space(14.0);
+        if self.store.is_some() {
+            let parent_ids = self.cached_parents(&person.id);
+            let child_ids = self.cached_children(&person.id);
+            let mut link_request = None;
+            let mut unlink_action = None;
+            card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.heading("Family");
+                for (title, ids) in [("Parents", parent_ids), ("Children", child_ids)] {
+                    ui.label(title);
+                    if ids.is_empty() {
+                        ui.small("None linked yet");
+                    } else {
+                        for id in ids {
+                            if let Some(relative) = self.people.iter().find(|p| p.id == id) {
+                                ui.horizontal(|ui| {
+                                    if ui.link(format!("{} · {}", relative.name, id)).clicked() {
+                                        navigate = Some(id.clone());
+                                    }
+                                    if ui.small_button("Unlink…").clicked() {
+                                        self.pending_unlink = Some(if title == "Parents" {
+                                            (id.clone(), person.id.clone())
+                                        } else {
+                                            (person.id.clone(), id.clone())
+                                        });
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                ui.add_space(12.0);
+                ui.label("Link an existing person as a parent");
+                if self.parent_query_for.as_deref() != Some(person.id.as_str()) {
+                    self.parent_query_for = Some(person.id.clone());
+                    self.parent_query.clear();
+                }
+                let mut excluded: std::collections::HashSet<&str> = self.links.iter()
+                    .filter(|(_, child)| child == &person.id).map(|(parent, _)| parent.as_str()).collect();
+                excluded.insert(person.id.as_str());
+                person_picker(ui, ("parent_picker", &person.id), &self.people, &excluded,
+                    &mut self.selected_parent, &mut self.parent_query);
+                if ui
+                    .add_enabled(
+                        self.selected_parent.is_some(),
+                        egui::Button::new("Link parent"),
+                    )
+                    .clicked()
+                {
+                    link_request = self.selected_parent.clone();
+                }
+                if let Some((parent_id, child_id)) = &self.pending_unlink {
+                    let parent_name = self.people.iter().find(|p| &p.id == parent_id).map(|p| p.name.as_str()).unwrap_or(parent_id);
+                    let child_name = self.people.iter().find(|p| &p.id == child_id).map(|p| p.name.as_str()).unwrap_or(child_id);
+                    ui.separator();
+                    ui.label(format!("Remove parent link: {parent_name} → {child_name}? Both people remain saved."));
+                    ui.horizontal(|ui| {
+                        if ui.button("Confirm unlink").clicked() { unlink_action = Some(true); }
+                        if ui.button("Keep link").clicked() { unlink_action = Some(false); }
+                    });
+                }
+            });
+            if let Some(confirm) = unlink_action {
+                if confirm {
+                    self.confirm_unlink();
+                } else {
+                    self.pending_unlink = None;
+                }
+            }
+            if let Some(parent) = link_request {
+                self.link_parent(&parent);
+            }
+        }
+        if let Some(id) = navigate {
+            self.select_person(id);
+        }
+    }
+
+    fn draw_profile_timeline(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
         let (profile_events, sources) = self
             .store
             .as_ref()
@@ -1448,257 +1719,158 @@ impl EchelonApp {
                 (events, store.load_sources().unwrap_or_default())
             })
             .unwrap_or_default();
+        let mut navigate = None;
         let mut add_event = false;
-        let mut add_source = false;
         let mut delete_event = None;
         let mut save_event = None;
-        let mut save_source = None;
-        let mut delete_source = None;
-        ui.columns(2, |columns| {
-            card_frame(pal).show(&mut columns[0], |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height(230.0);
-                ui.heading("Life events");
-                ui.add_space(10.0);
-                for (label, date, place) in [
-                    ("Birth", &person.birth_date, &person.birth_place),
-                    ("Death", &person.death_date, &person.death_place),
-                ] {
-                    ui.label(format!(
-                        "{label}: {}",
-                        [date.as_deref(), place.as_deref()]
-                            .into_iter()
-                            .flatten()
-                            .collect::<Vec<_>>()
-                            .join(" · ")
-                    ));
-                }
-                for event in &profile_events {
-                    let other = event
-                        .partner
-                        .as_ref()
-                        .and_then(|id| self.people.iter().find(|p| &p.id == id));
-                    ui.horizontal_wrapped(|ui| {
-                        let mut description = event.kind.clone();
-                        if let Some(date) = &event.date {
-                            description.push_str(&format!(" · {date}"));
-                        }
-                        if let Some(place) = &event.place {
-                            description.push_str(&format!(" · {place}"));
-                        }
-                        ui.label(description);
-                        if let Some(other) = other {
-                            if ui.link(format!("with {}", other.name)).clicked() {
-                                navigate = Some(other.id.clone());
-                            }
-                        }
-                        if event.kind.trim().eq_ignore_ascii_case("marriage")
-                            || event.kind.trim().eq_ignore_ascii_case("marr")
-                        {
-                            ui.small("Manage in Spouses & marriage");
-                        } else {
-                            if ui.small_button("Edit").clicked() {
-                                self.editing_event = Some(event.id.clone());
-                                self.event_kind = event.kind.clone();
-                                self.event_date = event.date.clone().unwrap_or_default();
-                                self.event_place = event.place.clone().unwrap_or_default();
-                                self.event_source = event.source.clone();
-                                self.event_partner = event.partner.clone();
-                            }
-                            if ui.small_button("Remove…").clicked() {
-                                self.pending_delete_event = Some(event.id.clone());
-                            }
-                        }
-                    });
-                    if self.editing_event.as_deref() == Some(event.id.as_str()) {
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.event_kind)
-                                    .hint_text("Event type"),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.event_date).hint_text("Date"),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.event_place)
-                                    .hint_text("Place"),
-                            );
-                            source_picker(ui, ("edit_event_source", &event.id), &sources, &mut self.event_source, &mut self.event_source_query);
-                        });
-                        let excluded = std::collections::HashSet::from([event.person.as_str()]);
-                        ui.horizontal(|ui| {
-                            ui.label("Other person (optional)");
-                            person_picker(
-                                ui,
-                                ("edit_event_partner", &event.id),
-                                &self.people,
-                                &excluded,
-                                &mut self.event_partner,
-                                &mut self.event_partner_query,
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            if ui.button("Save event").clicked() {
-                                save_event = Some(event.id.clone());
-                            }
-                            if ui.small_button("Cancel").clicked() {
-                                self.editing_event = None;
-                            }
-                        });
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Life events");
+            ui.add_space(10.0);
+            for (label, date, place) in [
+                ("Birth", &person.birth_date, &person.birth_place),
+                ("Death", &person.death_date, &person.death_place),
+            ] {
+                ui.label(format!(
+                    "{label}: {}",
+                    [date.as_deref(), place.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                ));
+            }
+            for event in &profile_events {
+                let other = event
+                    .partner
+                    .as_ref()
+                    .and_then(|id| self.people.iter().find(|p| &p.id == id));
+                ui.horizontal_wrapped(|ui| {
+                    let mut description = event.kind.clone();
+                    if let Some(date) = &event.date {
+                        description.push_str(&format!(" · {date}"));
                     }
-                    if self.pending_delete_event.as_deref() == Some(event.id.as_str()) {
-                        ui.label("Remove this event and its source citation? You can undo this in Recent edits.");
-                        ui.horizontal(|ui| {
-                            if ui.button("Confirm remove event").clicked() { delete_event = Some(event.id.clone()); }
-                            if ui.small_button("Keep event").clicked() { self.pending_delete_event = None; }
-                        });
+                    if let Some(place) = &event.place {
+                        description.push_str(&format!(" · {place}"));
                     }
-                    if let Some(source_id) = &event.source {
-                        if let Some(source) = sources.iter().find(|source| &source.id == source_id)
-                        {
-                            ui.small(format!("  Source: {}", source.title));
+                    ui.label(description);
+                    if let Some(other) = other {
+                        if ui.link(format!("with {}", other.name)).clicked() {
+                            navigate = Some(other.id.clone());
                         }
                     }
-                }
-                if self.editing_event.is_none() {
-                    ui.separator();
-                    ui.label(egui::RichText::new("Add life event").strong());
+                    if event.kind.trim().eq_ignore_ascii_case("marriage")
+                        || event.kind.trim().eq_ignore_ascii_case("marr")
+                    {
+                        ui.small("Manage in Spouses & marriage");
+                    } else {
+                        if ui.small_button("Edit").clicked() {
+                            self.editing_event = Some(event.id.clone());
+                            self.event_kind = event.kind.clone();
+                            self.event_date = event.date.clone().unwrap_or_default();
+                            self.event_place = event.place.clone().unwrap_or_default();
+                            self.event_source = event.source.clone();
+                            self.event_partner = event.partner.clone();
+                        }
+                        if ui.small_button("Remove…").clicked() {
+                            self.pending_delete_event = Some(event.id.clone());
+                        }
+                    }
+                });
+                if self.editing_event.as_deref() == Some(event.id.as_str()) {
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.event_kind)
-                                .hint_text("Type (baptism, census…)")
-                                .desired_width(145.0),
+                                .hint_text("Event type"),
                         );
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.event_date)
-                                .hint_text("Date")
-                                .desired_width(110.0),
+                            egui::TextEdit::singleline(&mut self.event_date).hint_text("Date"),
                         );
                     });
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.event_place)
-                                .hint_text("Place (optional)")
-                                .desired_width(160.0),
+                                .hint_text("Place"),
                         );
-                        source_picker(ui, "event_source_picker", &sources, &mut self.event_source, &mut self.event_source_query);
+                        source_picker(ui, ("edit_event_source", &event.id), &sources, &mut self.event_source, &mut self.event_source_query);
                     });
-                    let excluded = std::collections::HashSet::from([person.id.as_str()]);
+                    let excluded = std::collections::HashSet::from([event.person.as_str()]);
                     ui.horizontal(|ui| {
                         ui.label("Other person (optional)");
                         person_picker(
                             ui,
-                            ("new_event_partner", &person.id),
+                            ("edit_event_partner", &event.id),
                             &self.people,
                             &excluded,
                             &mut self.event_partner,
                             &mut self.event_partner_query,
                         );
                     });
-                    if ui
-                        .add_enabled(self.store.is_some(), egui::Button::new("Add event"))
-                        .clicked()
-                    {
-                        add_event = true;
-                    }
-                }
-            });
-            card_frame(pal).show(&mut columns[1], |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height(230.0);
-                ui.heading("Research");
-                ui.add_space(10.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.source_query)
-                        .hint_text("Filter sources by title or details…")
-                        .desired_width(ui.available_width()),
-                );
-                let source_filter = self.source_query.trim().to_lowercase();
-                let matching_sources: Vec<_> = sources
-                    .iter()
-                    .filter(|source| {
-                        source_filter.is_empty()
-                            || source.title.to_lowercase().contains(&source_filter)
-                            || source
-                                .detail
-                                .as_deref()
-                                .is_some_and(|detail| detail.to_lowercase().contains(&source_filter))
-                    })
-                    .collect();
-                egui::ScrollArea::vertical()
-                    .id_salt("research_source_list")
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                for source in matching_sources {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&source.title).strong());
-                        if ui.small_button("Edit").clicked() {
-                            self.editing_source = Some(source.id.clone());
-                            self.source_title = source.title.clone();
-                            self.source_detail = source.detail.clone().unwrap_or_default();
+                        if ui.button("Save event").clicked() {
+                            save_event = Some(event.id.clone());
                         }
-                        if ui.small_button("Remove").clicked() {
-                            self.pending_delete_source = Some(source.id.clone());
+                        if ui.small_button("Cancel").clicked() {
+                            self.editing_event = None;
                         }
                     });
-                    if self.editing_source.as_deref() == Some(source.id.as_str()) {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.source_title)
-                                .hint_text("Source title"),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.source_detail)
-                                .hint_text("Page, URL, repository"),
-                        );
-                        ui.horizontal(|ui| {
-                            if ui.button("Save source").clicked() {
-                                save_source = Some(source.id.clone());
-                            }
-                            if ui.small_button("Cancel").clicked() {
-                                self.editing_source = None;
-                            }
-                        });
-                    } else if let Some(detail) = &source.detail {
-                        ui.small(detail);
-                    }
-                    if self.pending_delete_source.as_deref() == Some(source.id.as_str()) {
-                        ui.label(
-                            "Remove this source? Events keep their details but lose this citation.",
-                        );
-                        ui.horizontal(|ui| {
-                            if ui.button("Confirm remove source").clicked() {
-                                delete_source = Some(source.id.clone());
-                            }
-                            if ui.small_button("Keep source").clicked() {
-                                self.pending_delete_source = None;
-                            }
-                        });
-                    }
                 }
+                if self.pending_delete_event.as_deref() == Some(event.id.as_str()) {
+                    ui.label("Remove this event and its source citation? You can undo this in Recent edits.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Confirm remove event").clicked() { delete_event = Some(event.id.clone()); }
+                        if ui.small_button("Keep event").clicked() { self.pending_delete_event = None; }
                     });
-                if self.editing_source.is_none() {
-                    ui.separator();
-                    ui.label(egui::RichText::new("Add source").strong());
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.source_title)
-                            .hint_text("Title (book, record, archive…)")
-                            .desired_width(ui.available_width()),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.source_detail)
-                            .hint_text("Page, URL, repository (optional)")
-                            .desired_width(ui.available_width()),
-                    );
-                    if ui
-                        .add_enabled(self.store.is_some(), egui::Button::new("Add source"))
-                        .clicked()
+                }
+                if let Some(source_id) = &event.source {
+                    if let Some(source) = sources.iter().find(|source| &source.id == source_id)
                     {
-                        add_source = true;
+                        ui.small(format!("  Source: {}", source.title));
                     }
                 }
-            });
+            }
+            if self.editing_event.is_none() {
+                ui.separator();
+                ui.label(egui::RichText::new("Add life event").strong());
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.event_kind)
+                            .hint_text("Type (baptism, census…)")
+                            .desired_width(145.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.event_date)
+                            .hint_text("Date")
+                            .desired_width(110.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.event_place)
+                            .hint_text("Place (optional)")
+                            .desired_width(160.0),
+                    );
+                    source_picker(ui, "event_source_picker", &sources, &mut self.event_source, &mut self.event_source_query);
+                });
+                let excluded = std::collections::HashSet::from([person.id.as_str()]);
+                ui.horizontal(|ui| {
+                    ui.label("Other person (optional)");
+                    person_picker(
+                        ui,
+                        ("new_event_partner", &person.id),
+                        &self.people,
+                        &excluded,
+                        &mut self.event_partner,
+                        &mut self.event_partner_query,
+                    );
+                });
+                if ui
+                    .add_enabled(self.store.is_some(), egui::Button::new("Add event"))
+                    .clicked()
+                {
+                    add_event = true;
+                }
+            }
         });
         if let Some(store) = self.store.as_mut() {
             if add_event {
@@ -1720,16 +1892,6 @@ impl EchelonApp {
                         self.notice = "Life event added.".into();
                     }
                     Err(error) => self.notice = format!("Could not add event: {error}"),
-                }
-            }
-            if add_source {
-                match store.add_source(&self.source_title, Some(&self.source_detail)) {
-                    Ok(_) => {
-                        self.source_title.clear();
-                        self.source_detail.clear();
-                        self.notice = "Source added.".into();
-                    }
-                    Err(error) => self.notice = format!("Could not add source: {error}"),
                 }
             }
             if let Some(id) = delete_event {
@@ -1757,6 +1919,125 @@ impl EchelonApp {
                     Err(error) => self.notice = format!("Could not update event: {error}"),
                 }
             }
+        }
+        if let Some(id) = navigate {
+            self.select_person(id);
+        }
+    }
+
+    fn draw_profile_sources(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        let sources = self
+            .store
+            .as_ref()
+            .map(|store| store.load_sources().unwrap_or_default())
+            .unwrap_or_default();
+        let mut add_source = false;
+        let mut save_source = None;
+        let mut delete_source = None;
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Sources");
+            ui.add_space(10.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.source_query)
+                    .hint_text("Filter sources by title or details…")
+                    .desired_width(ui.available_width()),
+            );
+            let source_filter = self.source_query.trim().to_lowercase();
+            let matching_sources: Vec<_> = sources
+                .iter()
+                .filter(|source| {
+                    source_filter.is_empty()
+                        || source.title.to_lowercase().contains(&source_filter)
+                        || source
+                            .detail
+                            .as_deref()
+                            .is_some_and(|detail| detail.to_lowercase().contains(&source_filter))
+                })
+                .collect();
+            egui::ScrollArea::vertical()
+                .id_salt("research_source_list")
+                .max_height(420.0)
+                .show(ui, |ui| {
+            for source in matching_sources {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&source.title).strong());
+                    if ui.small_button("Edit").clicked() {
+                        self.editing_source = Some(source.id.clone());
+                        self.source_title = source.title.clone();
+                        self.source_detail = source.detail.clone().unwrap_or_default();
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        self.pending_delete_source = Some(source.id.clone());
+                    }
+                });
+                if self.editing_source.as_deref() == Some(source.id.as_str()) {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.source_title)
+                            .hint_text("Source title"),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.source_detail)
+                            .hint_text("Page, URL, repository"),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Save source").clicked() {
+                            save_source = Some(source.id.clone());
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            self.editing_source = None;
+                        }
+                    });
+                } else if let Some(detail) = &source.detail {
+                    ui.small(detail);
+                }
+                if self.pending_delete_source.as_deref() == Some(source.id.as_str()) {
+                    ui.label(
+                        "Remove this source? Events keep their details but lose this citation.",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Confirm remove source").clicked() {
+                            delete_source = Some(source.id.clone());
+                        }
+                        if ui.small_button("Keep source").clicked() {
+                            self.pending_delete_source = None;
+                        }
+                    });
+                }
+            }
+                });
+            if self.editing_source.is_none() {
+                ui.separator();
+                ui.label(egui::RichText::new("Add source").strong());
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.source_title)
+                        .hint_text("Title (book, record, archive…)")
+                        .desired_width(ui.available_width()),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.source_detail)
+                        .hint_text("Page, URL, repository (optional)")
+                        .desired_width(ui.available_width()),
+                );
+                if ui
+                    .add_enabled(self.store.is_some(), egui::Button::new("Add source"))
+                    .clicked()
+                {
+                    add_source = true;
+                }
+            }
+        });
+        if let Some(store) = self.store.as_mut() {
+            if add_source {
+                match store.add_source(&self.source_title, Some(&self.source_detail)) {
+                    Ok(_) => {
+                        self.source_title.clear();
+                        self.source_detail.clear();
+                        self.notice = "Source added.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not add source: {error}"),
+                }
+            }
             if let Some(id) = save_source {
                 match store.update_source(&id, &self.source_title, Some(&self.source_detail)) {
                     Ok(_) => {
@@ -1778,16 +2059,6 @@ impl EchelonApp {
                     Err(error) => self.notice = format!("Could not remove source: {error}"),
                 }
             }
-        }
-        if let Some(id) = navigate {
-            self.selected_id = Some(id);
-            self.editing_id = None;
-            self.editing_event = None;
-            self.pending_delete_event = None;
-            self.new_alias.clear();
-            self.selected_parent = None;
-            self.pending_unlink = None;
-            self.pending_delete = None;
         }
     }
 
@@ -2583,6 +2854,7 @@ impl EchelonApp {
                         ui.label("No matches. Try a different spelling or place.");
                     }
                     let row_height = 82.0;
+                    let mut clicked_person = None;
                     egui::ScrollArea::vertical().show_rows(
                         ui,
                         row_height,
@@ -2620,14 +2892,7 @@ impl EchelonApp {
                                         )
                                         .clicked()
                                     {
-                                        self.selected_id = Some(person.id.clone());
-                                        self.editing_event = None;
-                                        self.pending_delete_event = None;
-                                        self.new_alias.clear();
-                                        self.selected_parent = None;
-                                        self.editing_id = None;
-                                        self.pending_unlink = None;
-                                        self.pending_delete = None;
+                                        clicked_person = Some(person.id.clone());
                                     }
                                     // Reserve one fixed-height line so virtualization stays exact.
                                     let text = reason
@@ -2642,6 +2907,9 @@ impl EchelonApp {
                             }
                         },
                     );
+                    if let Some(id) = clicked_person {
+                        self.select_person(id);
+                    }
                 }
             });
 
@@ -2653,12 +2921,6 @@ impl EchelonApp {
                 });
         }
 
-        let mut link_request = None;
-        let mut edit_action = None;
-        let mut unlink_action = None;
-        let mut delete_action = None;
-        let mut save_alias_requested = false;
-        let mut remove_alias_requested = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(pal.parchment).inner_margin(egui::Margin::symmetric(14, 10)))
             .show_inside(root, |ui| {
@@ -2728,192 +2990,9 @@ impl EchelonApp {
             });
             }
             self.draw_profile_dashboard(ui, pal);
-            if let Some(person) = self
-                .people
-                .iter()
-                .find(|p| Some(p.id.as_str()) == self.selected_id.as_deref())
-            {
-                let parent_ids = self.cached_parents(&person.id);
-                let child_ids = self.cached_children(&person.id);
-                ui.add_space(16.0);
-                card_frame(pal).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.heading("Profile details & family tools");
-                ui.label(
-                    egui::RichText::new(format!("Person ID: {}", person.id))
-                        .small()
-                        .color(pal.muted),
-                );
-                if self.editing_id.as_deref() == Some(&person.id) {
-                    ui.label("Name");
-                    ui.text_edit_singleline(&mut self.edit_name);
-                    ui.label("Sex");
-                    egui::ComboBox::from_id_salt("sex_picker")
-                        .selected_text(if self.edit_sex.is_empty() {
-                            "Not recorded"
-                        } else {
-                            self.edit_sex.as_str()
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.edit_sex, String::new(), "Not recorded");
-                            ui.selectable_value(&mut self.edit_sex, "Male".into(), "Male");
-                            ui.selectable_value(&mut self.edit_sex, "Female".into(), "Female");
-                        });
-                    ui.label("Birth date (as recorded; clear to remove)");
-                    ui.text_edit_singleline(&mut self.edit_birth_date);
-                    ui.label("Birth place (clear to remove)");
-                    ui.text_edit_singleline(&mut self.edit_place);
-                    ui.label("Death date (as recorded; clear to remove)");
-                    ui.text_edit_singleline(&mut self.edit_death_date);
-                    ui.label("Death place (clear to remove)");
-                    ui.text_edit_singleline(&mut self.edit_death_place);
-                    ui.horizontal(|ui| {
-                        if ui.button("Save changes").clicked() { edit_action = Some("save"); }
-                        if ui.button("Cancel").clicked() { edit_action = Some("cancel"); }
-                    });
-                } else {
-                    ui.label(format!("Sex: {}", person.sex.as_deref().unwrap_or("Not recorded")));
-                    ui.label(format!("Birth: {} · {}", person.birth_date.as_deref().unwrap_or("Date not recorded"), person.birth_place.as_deref().unwrap_or("Place not recorded")));
-                    ui.label(format!("Death: {} · {}", person.death_date.as_deref().unwrap_or("Date not recorded"), person.death_place.as_deref().unwrap_or("Place not recorded")));
-                    ui.horizontal(|ui| {
-                        if ui.button("Edit person").clicked() {
-                            edit_action = Some("begin");
-                        }
-                        if ui.button("Delete person…").clicked() {
-                            self.pending_delete = Some(person.id.clone());
-                        }
-                    });
-                    if self.pending_delete.as_deref() == Some(person.id.as_str()) {
-                        ui.add_space(6.0);
-                        ui.colored_label(
-                            pal.accent_deep,
-                            format!(
-                                "Delete {} and all their family links? You can restore this with Undo.",
-                                person.name
-                            ),
-                        );
-                        ui.horizontal(|ui| {
-                            if ui.button("Confirm delete").clicked() {
-                                delete_action = Some(true);
-                            }
-                            if ui.button("Keep person").clicked() {
-                                delete_action = Some(false);
-                            }
-                        });
-                    }
-                }
-                ui.add_space(14.0);
-                ui.heading("Other names");
-                for alias in &person.aliases {
-                    ui.horizontal(|ui| {
-                        ui.label(alias);
-                        if ui.small_button("Remove").clicked() {
-                            remove_alias_requested = Some(alias.clone());
-                        }
-                    });
-                }
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.new_alias).hint_text("Nickname or alternate spelling"));
-                    if ui.button("Add name").clicked() { save_alias_requested = true; }
-                });
-                if self.store.is_some() {
-                    ui.add_space(16.0);
-                    ui.heading("Family");
-                    for (title, ids) in [("Parents", parent_ids), ("Children", child_ids)] {
-                        ui.label(title);
-                        if ids.is_empty() {
-                            ui.small("None linked yet");
-                        } else {
-                            for id in ids {
-                                if let Some(relative) = self.people.iter().find(|p| p.id == id) {
-                                    ui.horizontal(|ui| {
-                                        if ui.link(format!("{} · {}", relative.name, id)).clicked() {
-                                            self.selected_id = Some(id.clone());
-                                            self.editing_event = None;
-                                            self.pending_delete_event = None;
-                                            self.new_alias.clear();
-                                            self.selected_parent = None;
-                                            self.editing_id = None;
-                                            self.pending_unlink = None;
-                                            self.pending_delete = None;
-                                        }
-                                        if ui.small_button("Unlink…").clicked() {
-                                            self.pending_unlink = Some(if title == "Parents" {
-                                                (id.clone(), person.id.clone())
-                                            } else {
-                                                (person.id.clone(), id.clone())
-                                            });
-                                        }
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    ui.add_space(12.0);
-                    ui.label("Link an existing person as a parent");
-                    if self.parent_query_for.as_deref() != Some(person.id.as_str()) {
-                        self.parent_query_for = Some(person.id.clone());
-                        self.parent_query.clear();
-                    }
-                    let mut excluded: std::collections::HashSet<&str> = self.links.iter()
-                        .filter(|(_, child)| child == &person.id).map(|(parent, _)| parent.as_str()).collect();
-                    excluded.insert(person.id.as_str());
-                    person_picker(ui, ("parent_picker", &person.id), &self.people, &excluded,
-                        &mut self.selected_parent, &mut self.parent_query);
-                    if ui
-                        .add_enabled(
-                            self.selected_parent.is_some(),
-                            egui::Button::new("Link parent"),
-                        )
-                        .clicked()
-                    {
-                        link_request = self.selected_parent.clone();
-                    }
-                    if let Some((parent_id, child_id)) = &self.pending_unlink {
-                        let parent_name = self.people.iter().find(|p| &p.id == parent_id).map(|p| p.name.as_str()).unwrap_or(parent_id);
-                        let child_name = self.people.iter().find(|p| &p.id == child_id).map(|p| p.name.as_str()).unwrap_or(child_id);
-                        ui.separator();
-                        ui.label(format!("Remove parent link: {parent_name} → {child_name}? Both people remain saved."));
-                        ui.horizontal(|ui| {
-                            if ui.button("Confirm unlink").clicked() { unlink_action = Some(true); }
-                            if ui.button("Keep link").clicked() { unlink_action = Some(false); }
-                        });
-                    }
-                }
-                });
-            }
             });
             }
         });
-        if save_alias_requested {
-            self.save_alias();
-        }
-        if let Some(alias) = remove_alias_requested {
-            self.remove_alias(&alias);
-        }
-        match edit_action {
-            Some("begin") => self.begin_edit(),
-            Some("save") => self.save_edit(),
-            Some("cancel") => self.editing_id = None,
-            _ => {}
-        }
-        if let Some(confirm) = unlink_action {
-            if confirm {
-                self.confirm_unlink();
-            } else {
-                self.pending_unlink = None;
-            }
-        }
-        if let Some(confirm) = delete_action {
-            if confirm {
-                self.confirm_delete();
-            } else {
-                self.pending_delete = None;
-            }
-        }
-        if let Some(parent) = link_request {
-            self.link_parent(&parent);
-        }
     }
 }
 
@@ -4248,6 +4327,99 @@ mod tests {
         assert_eq!(app.people[0].name, "Recent Person");
         assert_eq!(app.recent_databases[0], recent);
         assert!(app.pending_switch.is_none());
+    }
+
+    #[test]
+    fn profile_tab_bar_switches_tabs_and_resets_to_overview_on_person_switch() {
+        fn frame(
+            ctx: &egui::Context,
+            app: &mut EchelonApp,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_app(ui),
+            )
+        }
+        fn collect(shape: &egui::epaint::Shape, labels: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => labels.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, labels);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn labels(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+            let mut labels = Vec::new();
+            for shape in &output.shapes {
+                collect(&shape.shape, &mut labels);
+            }
+            labels
+        }
+        fn click(ctx: &egui::Context, app: &mut EchelonApp, pos: egui::Pos2) {
+            for pressed in [true, false] {
+                frame(
+                    ctx,
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("family.ech"));
+        app.new_name = "Alex One".into();
+        app.save_person();
+        app.new_name = "Sam Two".into();
+        app.save_person();
+        let second = app.selected_id.clone().unwrap();
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Palette::default_theme());
+        assert_eq!(app.profile_tab, ProfileTab::Overview);
+        for (label, tab) in [
+            ("Family", ProfileTab::Family),
+            ("Timeline", ProfileTab::Timeline),
+            ("Sources", ProfileTab::Sources),
+        ] {
+            let output = frame(&ctx, &mut app, vec![]);
+            let position = labels(&output)
+                .iter()
+                .find(|(text, _)| text == label)
+                .unwrap()
+                .1;
+            click(&ctx, &mut app, position);
+            assert_eq!(app.profile_tab, tab);
+        }
+        // Selecting a different person lands back on Overview.
+        let output = frame(&ctx, &mut app, vec![]);
+        let alex_row = labels(&output)
+            .iter()
+            .find(|(text, _)| text.contains("Alex One"))
+            .unwrap()
+            .1;
+        click(&ctx, &mut app, alex_row);
+        assert_ne!(app.selected_id.as_deref(), Some(second.as_str()));
+        assert_eq!(app.profile_tab, ProfileTab::Overview);
     }
 
     #[test]
