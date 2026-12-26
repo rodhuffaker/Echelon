@@ -1,4 +1,4 @@
-use crate::{Event, Person, Source};
+use crate::{Event, Person, ResearchItem, Source};
 use rusqlite::{Connection, params};
 use std::path::{Path, PathBuf};
 
@@ -32,7 +32,7 @@ impl Store {
         check.prepare("SELECT id, name, birth_place FROM person LIMIT 0")?;
         check.prepare("SELECT parent_id, child_id FROM parent_child LIMIT 0")?;
         let version: i64 = check.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 6 {
+        if version > 9 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
@@ -48,13 +48,13 @@ impl Store {
         }
         let connection = Connection::open(path)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 6 {
+        if version > 9 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
         }
         // Preserve the original file before any schema upgrade.
-        if version < 6 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
+        if version < 9 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
             crate::safety::create_backup(&connection, path)?;
         }
         connection.execute_batch(
@@ -143,6 +143,62 @@ impl Store {
                     Err(error)
                 })?;
         }
+        if version < 7 {
+            let has_favorite: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('person') WHERE name='favorite')",
+                [],
+                |row| row.get(0),
+            )?;
+            connection
+                .execute_batch(
+                    if has_favorite {
+                        "PRAGMA user_version = 7;"
+                    } else {
+                        "BEGIN IMMEDIATE;
+                         ALTER TABLE person ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
+                         PRAGMA user_version = 7;
+                         COMMIT;"
+                    },
+                )
+                .or_else(|error| {
+                    let _ = connection.execute_batch("ROLLBACK;");
+                    Err(error)
+                })?;
+        }
+        if version < 8 {
+            let has_notes: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('person') WHERE name='notes')",
+                [],
+                |row| row.get(0),
+            )?;
+            connection.execute_batch(if has_notes {
+                "PRAGMA user_version = 8;"
+            } else {
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE person ADD COLUMN notes TEXT;
+                 PRAGMA user_version = 8;
+                 COMMIT;"
+            }).or_else(|error| {
+                let _ = connection.execute_batch("ROLLBACK;");
+                Err(error)
+            })?;
+        }
+        if version < 9 {
+            connection.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE IF NOT EXISTS research_item (
+                    id INTEGER PRIMARY KEY,
+                    person_id INTEGER NOT NULL REFERENCES person(id) ON DELETE CASCADE,
+                    text TEXT NOT NULL CHECK (length(trim(text)) > 0),
+                    done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1))
+                 );
+                 PRAGMA user_version = 9;
+                 COMMIT;",
+            ).or_else(|error| {
+                let _ = connection.execute_batch("ROLLBACK;");
+                Err(error)
+            })?;
+        }
         crate::safety::initialize_history(&connection)?;
         let mut store = Self {
             connection,
@@ -175,6 +231,9 @@ impl Store {
                 birth_date: None,
                 death_date: None,
                 death_place: None,
+                favorite: false,
+                notes: None,
+                research_items: Vec::new(),
             })
         })
     }
@@ -375,7 +434,7 @@ impl Store {
     pub fn load_people(&self) -> rusqlite::Result<Vec<Person>> {
         let mut stmt = self
             .connection
-            .prepare("SELECT id, name, birth_place, birth_date, death_date, death_place, sex FROM person ORDER BY id")?;
+            .prepare("SELECT id, name, birth_place, birth_date, death_date, death_place, sex, favorite, notes FROM person ORDER BY id")?;
         let rows = stmt.query_map([], |row| {
             let id: i64 = row.get(0)?;
             Ok(Person {
@@ -387,6 +446,9 @@ impl Store {
                 death_date: row.get(4)?,
                 death_place: row.get(5)?,
                 sex: row.get(6)?,
+                favorite: row.get::<_, i64>(7)? != 0,
+                notes: row.get(8)?,
+                research_items: Vec::new(),
             })
         })?;
         let mut people: Vec<Person> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -407,7 +469,120 @@ impl Store {
                 people[index].aliases.push(alias);
             }
         }
+        let mut research = self.connection.prepare(
+            "SELECT person_id, text FROM research_item ORDER BY person_id, id",
+        )?;
+        let rows = research.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (id, text) = row?;
+            if let Some(&index) = by_id.get(&id) {
+                people[index].research_items.push(text);
+            }
+        }
         Ok(people)
+    }
+
+    pub fn set_favorite(&mut self, id: &str, favorite: bool) -> rusqlite::Result<()> {
+        self.edit(
+            if favorite {
+                "Favorite person"
+            } else {
+                "Unfavorite person"
+            },
+            |store| {
+                let changed = store.connection.execute(
+                    "UPDATE person SET favorite = ?1 WHERE id = ?2",
+                    params![favorite as i64, parse_id(id)?],
+                )?;
+                if changed == 0 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    pub fn update_notes(&mut self, id: &str, notes: Option<&str>) -> rusqlite::Result<()> {
+        self.edit("Edit person notes", |store| {
+            let notes = notes.map(str::trim).filter(|value| !value.is_empty());
+            let changed = store.connection.execute(
+                "UPDATE person SET notes = ?1 WHERE id = ?2",
+                params![notes, parse_id(id)?],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn load_research_items(&self, person: &str) -> rusqlite::Result<Vec<ResearchItem>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, person_id, text, done FROM research_item WHERE person_id=?1 ORDER BY done, id",
+        )?;
+        statement.query_map([parse_id(person)?], |row| {
+            Ok(ResearchItem {
+                id: format!("R{}", row.get::<_, i64>(0)?),
+                person: format!("I{}", row.get::<_, i64>(1)?),
+                text: row.get(2)?,
+                done: row.get::<_, i64>(3)? != 0,
+            })
+        })?.collect()
+    }
+
+    pub fn add_research_item(&mut self, person: &str, text: &str) -> rusqlite::Result<ResearchItem> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName("Research item cannot be empty".into()));
+        }
+        self.edit("Add research item", |store| {
+            store.connection.execute(
+                "INSERT INTO research_item(person_id, text) VALUES (?1, ?2)",
+                params![parse_id(person)?, text],
+            )?;
+            Ok(ResearchItem {
+                id: format!("R{}", store.connection.last_insert_rowid()),
+                person: person.to_owned(),
+                text: text.to_owned(),
+                done: false,
+            })
+        })
+    }
+
+    pub fn set_research_item_done(&mut self, id: &str, done: bool) -> rusqlite::Result<()> {
+        self.edit(if done { "Complete research item" } else { "Reopen research item" }, |store| {
+            let changed = store.connection.execute(
+                "UPDATE research_item SET done=?1 WHERE id=?2",
+                params![done as i64, parse_prefixed(id, 'R')?],
+            )?;
+            if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+            Ok(())
+        })
+    }
+
+    pub fn update_research_item(&mut self, id: &str, text: &str) -> rusqlite::Result<()> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName("Research item cannot be empty".into()));
+        }
+        self.edit("Edit research item", |store| {
+            let changed = store.connection.execute(
+                "UPDATE research_item SET text=?1 WHERE id=?2",
+                params![text, parse_prefixed(id, 'R')?],
+            )?;
+            if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+            Ok(())
+        })
+    }
+
+    pub fn delete_research_item(&mut self, id: &str) -> rusqlite::Result<()> {
+        self.edit("Remove research item", |store| {
+            let changed = store.connection.execute(
+                "DELETE FROM research_item WHERE id=?1", [parse_prefixed(id, 'R')?],
+            )?;
+            if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+            Ok(())
+        })
     }
     pub fn add_parent(&mut self, parent: &str, child: &str) -> rusqlite::Result<()> {
         self.edit("Link parent", |store| {

@@ -69,6 +69,17 @@ struct EchelonApp {
     picker_location_error: Option<String>,
     adding_person: bool,
     search_cache: Option<(String, Vec<(usize, Option<String>)>)>,
+    recent_people: Vec<String>,
+    people_filter: PeopleFilter,
+    focus_people_search: bool,
+    notes_for: Option<String>,
+    note_text: String,
+    note_drafts: std::collections::HashMap<String, String>,
+    research_new: String,
+    research_for: Option<String>,
+    research_drafts: std::collections::HashMap<String, String>,
+    editing_research: Option<String>,
+    research_edit_text: String,
     tree_cache: Option<(String, echelon::tree::Layout)>,
     tree_labels: std::collections::HashMap<String, (String, String)>,
 }
@@ -87,6 +98,16 @@ enum ProfileTab {
     Family,
     Timeline,
     Sources,
+    Notes,
+    Research,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PeopleFilter {
+    #[default]
+    All,
+    Favorites,
+    Recent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +219,17 @@ impl EchelonApp {
             picker_location_error: None,
             adding_person: false,
             search_cache: None,
+            recent_people: Vec::new(),
+            people_filter: PeopleFilter::All,
+            focus_people_search: false,
+            notes_for: None,
+            note_text: String::new(),
+            note_drafts: std::collections::HashMap::new(),
+            research_new: String::new(),
+            research_for: None,
+            research_drafts: std::collections::HashMap::new(),
+            editing_research: None,
+            research_edit_text: String::new(),
             tree_cache: None,
             tree_labels: std::collections::HashMap::new(),
         }
@@ -221,7 +253,12 @@ impl EchelonApp {
     // Shared by every place the user navigates to a (possibly different) person:
     // the People sidebar, spouse/parent/child links, and event partner links.
     fn select_person(&mut self, id: String) {
+        self.recent_people.retain(|recent| recent != &id);
+        self.recent_people.insert(0, id.clone());
+        self.recent_people.truncate(10);
         self.selected_id = Some(id);
+        self.notes_for = None;
+        self.research_for = None;
         self.editing_event = None;
         self.pending_delete_event = None;
         self.new_alias.clear();
@@ -326,6 +363,8 @@ impl EchelonApp {
                 self.people = people;
                 self.links = links;
                 self.marriages = marriages;
+                self.notes_for = None;
+                self.search_cache = None;
                 if !self
                     .people
                     .iter()
@@ -734,6 +773,15 @@ impl EchelonApp {
             .to_path_buf();
         self.store = Some(store);
         self.people = people;
+        self.notes_for = None;
+        self.note_drafts.clear();
+        self.search_cache = None;
+        self.editing_research = None;
+        self.research_for = None;
+        self.research_drafts.clear();
+        self.research_new.clear();
+        self.recent_people.clear();
+        self.people_filter = PeopleFilter::All;
         self.links = links;
         self.query.clear();
         self.selected_id = None;
@@ -1320,17 +1368,20 @@ impl EchelonApp {
         };
         self.draw_profile_header(ui, pal, &person);
         ui.add_space(14.0);
-        self.draw_profile_tab_bar(ui, pal);
+        self.draw_profile_tab_bar(ui, pal, &person);
         ui.add_space(10.0);
         match self.profile_tab {
             ProfileTab::Overview => self.draw_profile_overview(ui, pal, &person),
             ProfileTab::Family => self.draw_profile_family(ui, pal, &person),
             ProfileTab::Timeline => self.draw_profile_timeline(ui, pal, &person),
             ProfileTab::Sources => self.draw_profile_sources(ui, pal),
+            ProfileTab::Notes => self.draw_profile_notes(ui, pal, &person),
+            ProfileTab::Research => self.draw_profile_research(ui, pal, &person),
         }
     }
 
     fn draw_profile_header(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
+        let mut favorite = None;
         card_frame(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
@@ -1339,7 +1390,16 @@ impl EchelonApp {
                     .color(pal.accent_deep),
             );
             ui.add_space(12.0);
-            ui.label(egui::RichText::new(&person.name).size(34.0).strong());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&person.name).size(34.0).strong());
+                let response = ui.add_enabled(
+                    self.store.is_some(),
+                    egui::Button::new(if person.favorite { "★" } else { "☆" }),
+                ).on_hover_text(if person.favorite { "Remove favorite" } else { "Add favorite" });
+                if response.clicked() {
+                    favorite = Some(!person.favorite);
+                }
+            });
             ui.label(
                 egui::RichText::new("Personal details and family relationships")
                     .size(18.0)
@@ -1389,15 +1449,35 @@ impl EchelonApp {
                 ui.label(egui::RichText::new(parts.join("   ·   ")).color(pal.muted));
             }
         });
+        if let Some(favorite) = favorite {
+            if let Some(store) = self.store.as_mut() {
+                match store.set_favorite(&person.id, favorite) {
+                    Ok(()) => {
+                        if let Some(person) = self.people.iter_mut().find(|p| p.id == person.id) {
+                            person.favorite = favorite;
+                        }
+                        self.search_cache = None;
+                        self.notice = if favorite { "Added to favorites." } else { "Removed from favorites." }.into();
+                    }
+                    Err(error) => self.notice = format!("Could not update favorite: {error}"),
+                }
+            }
+        }
     }
 
-    fn draw_profile_tab_bar(&mut self, ui: &mut egui::Ui, _pal: Palette) {
+    fn draw_profile_tab_bar(&mut self, ui: &mut egui::Ui, _pal: Palette, person: &Person) {
+        let open_research = self.store.as_ref()
+            .and_then(|store| store.load_research_items(&person.id).ok())
+            .map(|items| items.iter().filter(|item| !item.done).count())
+            .unwrap_or(0);
         ui.horizontal_wrapped(|ui| {
             for (tab, label) in [
-                (ProfileTab::Overview, "Overview"),
-                (ProfileTab::Family, "Family"),
-                (ProfileTab::Timeline, "Timeline"),
-                (ProfileTab::Sources, "Sources"),
+                (ProfileTab::Overview, "Overview".to_owned()),
+                (ProfileTab::Family, "Family".to_owned()),
+                (ProfileTab::Timeline, "Timeline".to_owned()),
+                (ProfileTab::Sources, "Sources".to_owned()),
+                (ProfileTab::Notes, if person.notes.as_deref().is_some_and(|notes| !notes.trim().is_empty()) { "Notes •".into() } else { "Notes".into() }),
+                (ProfileTab::Research, format!("Research ({open_research})")),
             ] {
                 if ui.selectable_label(self.profile_tab == tab, label).clicked() {
                     self.profile_tab = tab;
@@ -1703,7 +1783,7 @@ impl EchelonApp {
     }
 
     fn draw_profile_timeline(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
-        let (profile_events, sources) = self
+        let (mut profile_events, sources) = self
             .store
             .as_ref()
             .map(|store| {
@@ -1719,6 +1799,7 @@ impl EchelonApp {
                 (events, store.load_sources().unwrap_or_default())
             })
             .unwrap_or_default();
+        profile_events.sort_by_key(timeline_date_key);
         let mut navigate = None;
         let mut add_event = false;
         let mut delete_event = None;
@@ -2057,6 +2138,197 @@ impl EchelonApp {
                         self.notice = "Source removed; event citations were cleared.".into();
                     }
                     Err(error) => self.notice = format!("Could not remove source: {error}"),
+                }
+            }
+        }
+    }
+
+    fn draw_profile_notes(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
+        if self.notes_for.as_deref() != Some(person.id.as_str()) {
+            self.notes_for = Some(person.id.clone());
+            self.note_text = self.note_drafts.get(&person.id)
+                .cloned()
+                .unwrap_or_else(|| person.notes.clone().unwrap_or_default());
+        }
+        let mut save = false;
+        let mut draft_changed = false;
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Notes");
+            ui.label("Private notes for this person. They stay in this database and are not exported to GEDCOM.");
+            ui.add_space(8.0);
+            draft_changed = ui.add_sized(
+                [ui.available_width(), 240.0],
+                egui::TextEdit::multiline(&mut self.note_text)
+                    .hint_text("Research questions, context, or details to follow up…"),
+            ).changed();
+            let saved = person.notes.as_deref().unwrap_or_default();
+            if self.note_text.trim() != saved {
+                ui.small("Unsaved note changes");
+            }
+            if ui.add_enabled(
+                self.store.is_some() && self.note_text.trim() != saved,
+                egui::Button::new("Save notes (Ctrl/Cmd+S)"),
+            ).clicked() {
+                save = true;
+            }
+        });
+        if draft_changed {
+            self.note_drafts.insert(person.id.clone(), self.note_text.clone());
+        }
+        if save {
+            self.save_note_draft(&person.id);
+        }
+    }
+
+    fn save_note_draft(&mut self, person_id: &str) {
+        let Some(notes) = self.note_drafts.get(person_id).cloned() else { return; };
+        let current = self.people.iter().find(|person| person.id == person_id)
+            .and_then(|person| person.notes.clone()).unwrap_or_default();
+        if notes.trim() == current {
+            self.note_drafts.remove(person_id);
+            if self.notes_for.as_deref() == Some(person_id) {
+                self.note_text = current;
+            }
+            return;
+        }
+        let Some(store) = self.store.as_mut() else { return; };
+        match store.update_notes(person_id, Some(&notes)) {
+            Ok(()) => {
+                if let Some(person) = self.people.iter_mut().find(|person| person.id == person_id) {
+                    person.notes = (!notes.trim().is_empty()).then(|| notes.trim().to_owned());
+                }
+                if self.notes_for.as_deref() == Some(person_id) {
+                    self.note_text = notes.trim().to_owned();
+                }
+                self.note_drafts.remove(person_id);
+                self.search_cache = None;
+                self.notice = "Person notes saved.".into();
+            }
+            Err(error) => self.notice = format!("Could not save notes: {error}"),
+        }
+    }
+
+    fn draw_profile_research(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
+        if self.research_for.as_deref() != Some(person.id.as_str()) {
+            self.research_for = Some(person.id.clone());
+            self.research_new = self.research_drafts.get(&person.id).cloned().unwrap_or_default();
+        }
+        let items = self.store.as_ref()
+            .and_then(|store| store.load_research_items(&person.id).ok())
+            .unwrap_or_default();
+        let mut add = false;
+        let mut toggle = None;
+        let mut remove = None;
+        let mut save_edit = None;
+        let mut draft_changed = false;
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Research checklist");
+            ui.label("Keep track of records to find and questions to answer for this person.");
+            ui.add_space(10.0);
+            if items.is_empty() {
+                ui.label("No research items yet.");
+            }
+            for item in &items {
+                if self.editing_research.as_deref() == Some(item.id.as_str()) {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.research_edit_text)
+                            .desired_width(ui.available_width() - 120.0));
+                        if ui.button("Save").clicked() { save_edit = Some(item.id.clone()); }
+                        if ui.small_button("Cancel").clicked() { self.editing_research = None; }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        let mut done = item.done;
+                        if ui.checkbox(&mut done, "").changed() {
+                            toggle = Some((item.id.clone(), done));
+                        }
+                        let text = egui::RichText::new(&item.text);
+                        ui.label(if item.done { text.strikethrough() } else { text });
+                        if ui.small_button("Edit").clicked() {
+                            self.editing_research = Some(item.id.clone());
+                            self.research_edit_text = item.text.clone();
+                        }
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(item.id.clone());
+                        }
+                    });
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                let input = ui.add(egui::TextEdit::singleline(&mut self.research_new)
+                    .hint_text("Research question or next step…")
+                    .desired_width(ui.available_width() - 90.0));
+                draft_changed = input.changed();
+                if ui.add_enabled(self.store.is_some() && !self.research_new.trim().is_empty(),
+                    egui::Button::new("Add item")).clicked()
+                    || (input.has_focus()
+                        && !self.research_new.trim().is_empty()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                {
+                    add = true;
+                }
+            });
+        });
+        if draft_changed {
+            self.research_drafts.insert(person.id.clone(), self.research_new.clone());
+        }
+        if let Some(store) = self.store.as_mut() {
+            if add {
+                match store.add_research_item(&person.id, &self.research_new) {
+                    Ok(item) => {
+                        if let Some(person) = self.people.iter_mut().find(|p| p.id == item.person) {
+                            person.research_items.push(item.text);
+                        }
+                        self.search_cache = None;
+                        self.research_new.clear();
+                        self.research_drafts.remove(&person.id);
+                        self.notice = "Research item added.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not add research item: {error}"),
+                }
+            }
+            if let Some((id, done)) = toggle {
+                match store.set_research_item_done(&id, done) {
+                    Ok(()) => self.notice = if done { "Research item completed." } else { "Research item reopened." }.into(),
+                    Err(error) => self.notice = format!("Could not update research item: {error}"),
+                }
+            }
+            if let Some(id) = save_edit {
+                match store.update_research_item(&id, &self.research_edit_text) {
+                    Ok(()) => {
+                        if let Some(person) = self.people.iter_mut().find(|p| p.id == person.id) {
+                            if let Some(current) = items.iter().find(|item| item.id == id) {
+                                if let Some(text) = person.research_items.iter_mut().find(|text| **text == current.text) {
+                                    *text = self.research_edit_text.trim().to_owned();
+                                }
+                            }
+                        }
+                        self.search_cache = None;
+                        self.editing_research = None;
+                        self.research_edit_text.clear();
+                        self.notice = "Research item updated.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not update research item: {error}"),
+                }
+            }
+            if let Some(id) = remove {
+                match store.delete_research_item(&id) {
+                    Ok(()) => {
+                        if let Some(person) = self.people.iter_mut().find(|p| p.id == person.id) {
+                            if let Some(current) = items.iter().find(|item| item.id == id) {
+                                person.research_items.retain(|text| text != &current.text);
+                            }
+                        }
+                        self.search_cache = None;
+                        if self.editing_research.as_deref() == Some(id.as_str()) {
+                            self.editing_research = None;
+                        }
+                        self.notice = "Research item removed.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not remove research item: {error}"),
                 }
             }
         }
@@ -2689,6 +2961,14 @@ impl eframe::App for EchelonApp {
 
 impl EchelonApp {
     fn draw_app(&mut self, root: &mut egui::Ui) {
+        if root.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.focus_people_search = true;
+        }
+        if root.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+            if let Some(id) = self.selected_id.clone() {
+                self.save_note_draft(&id);
+            }
+        }
         if !root.ctx().egui_wants_keyboard_input() {
             let request = root.input_mut(|input| {
                 if input.consume_key(
@@ -2838,23 +3118,73 @@ impl EchelonApp {
                     });
                 });
                 ui.add_space(12.0);
-                ui.add(
+                let search = ui.add(
                     egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("Find anyone…")
+                        .id_salt("people_search")
+                        .hint_text("Find anyone…  Ctrl/Cmd+K · Enter opens · Esc clears")
                         .desired_width(f32::INFINITY)
                         .min_size(egui::vec2(0.0, 40.0)),
                 );
+                if self.focus_people_search {
+                    search.request_focus();
+                    self.focus_people_search = false;
+                }
+                let search_enter = search.has_focus()
+                    && !self.query.trim().is_empty()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if search.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    self.query.clear();
+                }
                 ui.add_space(8.0);
+                let favorite_count = self.people.iter().filter(|person| person.favorite).count();
+                let recent_count = self.people.iter()
+                    .filter(|person| self.recent_people.contains(&person.id))
+                    .count();
+                ui.horizontal(|ui| {
+                    for (filter, label) in [
+                        (PeopleFilter::All, format!("All {}", self.people.len())),
+                        (PeopleFilter::Favorites, format!("★ {favorite_count}")),
+                        (PeopleFilter::Recent, format!("Recent {recent_count}")),
+                    ] {
+                        let response = ui.selectable_label(self.people_filter == filter, label);
+                        let clicked = response.clicked();
+                        if filter == PeopleFilter::Favorites {
+                            response.on_hover_text("Favorites");
+                        } else if filter == PeopleFilter::Recent {
+                            response.on_hover_text("Recently opened profiles");
+                        }
+                        if clicked {
+                            self.people_filter = filter;
+                        }
+                    }
+                });
                 if self.people.is_empty() {
                     ui.label("No people yet. Add your first person on the right.");
                 } else {
                     self.refresh_search();
-                    let rows = &self.search_cache.as_ref().unwrap().1;
+                    let rows: Vec<_> = self.search_cache.as_ref().unwrap().1.iter()
+                        .filter(|(index, _)| match self.people_filter {
+                            PeopleFilter::All => true,
+                            PeopleFilter::Favorites => self.people[*index].favorite,
+                            PeopleFilter::Recent => self.recent_people.contains(&self.people[*index].id),
+                        })
+                        .cloned().collect();
                     if rows.is_empty() {
-                        ui.label("No matches. Try a different spelling or place.");
+                        ui.label(match self.people_filter {
+                            PeopleFilter::All => "No matches. Try a different spelling or place.",
+                            PeopleFilter::Favorites if self.query.trim().is_empty() => "No favorites yet. Mark someone with the star beside their name.",
+                            PeopleFilter::Favorites => "No favorite people match this search.",
+                            PeopleFilter::Recent if self.query.trim().is_empty() => "Profiles you open will appear here.",
+                            PeopleFilter::Recent => "No recent people match this search.",
+                        });
                     }
                     let row_height = 82.0;
-                    let mut clicked_person = None;
+                    let mut clicked_person: Option<(String, Option<String>)> = if search_enter {
+                        rows.first().map(|(index, reason)| (self.people[*index].id.clone(), reason.clone()))
+                    } else {
+                        None
+                    };
+                    let mut favorite_person = None;
                     egui::ScrollArea::vertical().show_rows(
                         ui,
                         row_height,
@@ -2881,19 +3211,21 @@ impl EchelonApp {
                                         (ui.available_width() - 24.0).max(1.0),
                                     );
                                     text.wrap.max_rows = 2;
-                                    if ui
-                                        .add_sized(
-                                            [ui.available_width(), 58.0],
+                                    ui.horizontal(|ui| {
+                                        if ui.add_sized(
+                                            [ui.available_width() - 35.0, 58.0],
                                             egui::Button::selectable(
-                                                self.selected_id.as_deref() == Some(&person.id),
-                                                text,
-                                            )
-                                            .right_text(""),
-                                        )
-                                        .clicked()
-                                    {
-                                        clicked_person = Some(person.id.clone());
-                                    }
+                                                self.selected_id.as_deref() == Some(&person.id), text,
+                                            ),
+                                        ).clicked() {
+                                            clicked_person = Some((person.id.clone(), reason.clone()));
+                                        }
+                                        if ui.small_button(if person.favorite { "★" } else { "☆" })
+                                            .on_hover_text(if person.favorite { "Remove favorite" } else { "Add favorite" }).clicked()
+                                        {
+                                            favorite_person = Some((person.id.clone(), !person.favorite));
+                                        }
+                                    });
                                     // Reserve one fixed-height line so virtualization stays exact.
                                     let text = reason
                                         .as_ref()
@@ -2907,8 +3239,29 @@ impl EchelonApp {
                             }
                         },
                     );
-                    if let Some(id) = clicked_person {
+                    if let Some((id, reason)) = clicked_person {
                         self.select_person(id);
+                        if let Some(reason) = reason {
+                            if reason.contains("research item") {
+                                self.profile_tab = ProfileTab::Research;
+                            } else if reason.contains("notes") {
+                                self.profile_tab = ProfileTab::Notes;
+                            }
+                        }
+                    }
+                    if let Some((id, favorite)) = favorite_person {
+                        if let Some(store) = self.store.as_mut() {
+                            match store.set_favorite(&id, favorite) {
+                                Ok(()) => {
+                                    if let Some(person) = self.people.iter_mut().find(|p| p.id == id) {
+                                        person.favorite = favorite;
+                                    }
+                                    self.search_cache = None;
+                                    self.notice = if favorite { "Added to favorites." } else { "Removed from favorites." }.into();
+                                }
+                                Err(error) => self.notice = format!("Could not update favorite: {error}"),
+                            }
+                        }
                     }
                 }
             });
@@ -3194,6 +3547,43 @@ fn short_years(person: &echelon::Person) -> String {
 }
 
 /// Truncate `text` to at most `max` characters, adding an ellipsis when cut.
+fn timeline_date_key(event: &echelon::Event) -> (i32, u8, u8, i64) {
+    let tokens: Vec<String> = event.date.as_deref().unwrap_or_default()
+        .to_ascii_uppercase()
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let year_index = tokens.iter().position(|token| {
+        token.len() == 4 && token.parse::<i32>().is_ok_and(|year| (1000..=2999).contains(&year))
+    });
+    let Some(year_index) = year_index else {
+        return (i32::MAX, 0, 0, event.id.trim_start_matches('E').parse().unwrap_or(i64::MAX));
+    };
+    let year = tokens[year_index].parse().unwrap_or(i32::MAX);
+    let month_names = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+    let named_month = tokens.iter().position(|token| month_names.contains(&token.as_str()));
+    let numeric_month = if named_month.is_none() {
+        [year_index.checked_sub(1), (year_index + 1 < tokens.len()).then_some(year_index + 1)]
+            .into_iter()
+            .flatten()
+            .find_map(|index| tokens[index].parse::<u8>().ok().filter(|month| (1..=12).contains(month)).map(|month| (index, month)))
+    } else {
+        None
+    };
+    let month_index = named_month.or_else(|| numeric_month.map(|(index, _)| index));
+    let month = named_month.map(|index| month_names.iter().position(|name| *name == tokens[index]).unwrap() as u8 + 1)
+        .or_else(|| numeric_month.map(|(_, month)| month)).unwrap_or(0);
+    let day = month_index.and_then(|index| {
+        [index.checked_sub(1), (index + 1 < tokens.len()).then_some(index + 1)]
+            .into_iter().flatten().find_map(|candidate| {
+                if candidate == year_index { return None; }
+                tokens[candidate].parse::<u8>().ok().filter(|day| (1..=31).contains(day))
+            })
+    }).unwrap_or(0);
+    (year, month, day, event.id.trim_start_matches('E').parse().unwrap_or(i64::MAX))
+}
+
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_owned()
@@ -4290,10 +4680,20 @@ mod tests {
         }
         app.pending_switch = Some((dir.path().join("other.ech"), true));
         app.pending_import = Some(dir.path().join("import.ged"));
-        click(&ctx, &mut app, tree);
+        let tree_now = labels(&frame(&ctx, &mut app, vec![]))
+            .iter()
+            .find(|(text, _)| text == "Tree view")
+            .unwrap()
+            .1;
+        click(&ctx, &mut app, tree_now);
         assert_eq!(app.view, MainView::Tree);
         assert!(app.pending_switch.is_none() && app.pending_import.is_none());
-        click(&ctx, &mut app, profile);
+        let profile_now = labels(&frame(&ctx, &mut app, vec![]))
+            .iter()
+            .find(|(text, _)| text == "Profile")
+            .unwrap()
+            .1;
+        click(&ctx, &mut app, profile_now);
         assert_eq!(app.view, MainView::Profile);
         assert_eq!(app.selected_id, selected);
         app.remember_database();
@@ -4303,7 +4703,12 @@ mod tests {
             .add_person("Recent Person", None)
             .unwrap();
         app.recent_databases.push(recent.clone());
-        click(&ctx, &mut app, database);
+        let database_now = labels(&frame(&ctx, &mut app, vec![]))
+            .iter()
+            .find(|(text, _)| text == "Database")
+            .unwrap()
+            .1;
+        click(&ctx, &mut app, database_now);
         let output = frame(&ctx, &mut app, vec![]);
         let visible = labels(&output);
         let heading = visible
@@ -4400,11 +4805,19 @@ mod tests {
             ("Family", ProfileTab::Family),
             ("Timeline", ProfileTab::Timeline),
             ("Sources", ProfileTab::Sources),
+            ("Notes", ProfileTab::Notes),
+            ("Research", ProfileTab::Research),
         ] {
             let output = frame(&ctx, &mut app, vec![]);
             let position = labels(&output)
                 .iter()
-                .find(|(text, _)| text == label)
+                .find(|(text, _)| {
+                    if tab == ProfileTab::Research {
+                        text.starts_with("Research (")
+                    } else {
+                        text == label
+                    }
+                })
                 .unwrap()
                 .1;
             click(&ctx, &mut app, position);
@@ -4750,6 +5163,9 @@ mod tests {
                 birth_place: Some("Phoenix Arizona".into()),
                 death_date: None,
                 death_place: None,
+                favorite: false,
+                notes: None,
+                research_items: Vec::new(),
             })
             .collect();
         app.links = (1..10_000)

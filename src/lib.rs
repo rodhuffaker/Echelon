@@ -15,6 +15,9 @@ pub struct Person {
     pub birth_date: Option<String>,
     pub death_date: Option<String>,
     pub death_place: Option<String>,
+    pub favorite: bool,
+    pub notes: Option<String>,
+    pub research_items: Vec<String>,
 }
 
 /// A citation. `detail` holds free-text specifics (page, URL, repository).
@@ -36,6 +39,14 @@ pub struct Event {
     pub date: Option<String>,
     pub place: Option<String>,
     pub source: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResearchItem {
+    pub id: String,
+    pub person: String,
+    pub text: String,
+    pub done: bool,
 }
 
 #[derive(Debug)]
@@ -141,16 +152,22 @@ pub fn search_with_family<'a>(
             let death_date = person.death_date.as_deref().map(normalize);
             let death_place = person.death_place.as_deref().map(normalize);
             let sex = person.sex.as_deref().map(normalize);
+            let notes = person.notes.as_deref().map(normalize);
+            let research_items: Vec<String> = person.research_items.iter().map(|item| normalize(item)).collect();
             for (label, value, weight) in [
                 ("birth place", &birth_place, 40),
                 ("birth date", &birth_date, 38),
                 ("death date", &death_date, 36),
                 ("death place", &death_place, 34),
                 ("sex", &sex, 20),
+                ("notes", &notes, 18),
             ] {
                 if let Some(value) = value {
                     fields.push((label, value.as_str(), weight));
                 }
+            }
+            for item in &research_items {
+                fields.push(("research item", item.as_str(), 16));
             }
             if let Some(relatives) = family.get(person.id.as_str()) {
                 for (role, name, weight) in relatives {

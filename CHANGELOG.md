@@ -3,6 +3,26 @@
 ## Unreleased
 
 ### Added
+- Favorite toggle beside a person's profile name.
+- Ctrl/Cmd+K focuses People search from anywhere in the app.
+- Enter opens the first filtered person from the focused People search field.
+- Escape clears the focused People search field.
+- Per-person research checklists with undoable add, edit, complete/reopen, and remove
+  actions. Schema v9 adds checklist storage and preserves all prior data.
+- Research checklist text is included in People search and its match reason.
+- Search matches in notes and research items open the corresponding profile tab.
+- Profile tabs show when notes exist and how many research items remain open.
+- Unsaved note drafts stay attached to their person while navigating profiles.
+- Ctrl/Cmd+S saves the selected person's unsaved note draft.
+- Unsubmitted research checklist items also stay attached to their person while navigating.
+- Enter submits a nonempty Research checklist item from its text field.
+- A Notes profile tab with searchable, undoable per-person notes stored in each
+  database. Schema v8 adds the field without changing existing people.
+- Persistent person favorites with a one-click People sidebar filter. Favorite
+  changes are recorded in Recent edits and can be undone; schema v7 migration
+  preserves existing records and takes the usual pre-upgrade snapshot.
+- People sidebar filters for All, Favorites, and the ten most recently opened
+  profiles in the current database session.
 - Export the selected ancestor/descendant tree as a theme-matched, scalable SVG
   image, using the file browser to choose its destination.
 - GEDCOM import/export for individual life events, associated people, source
@@ -37,6 +57,8 @@
   editable in the GUI.
 
 ### Changed
+- Profile life events now sort by the year, month, and day found in recorded
+  dates, with undated or unrecognized dates at the end.
 - Reorganized the Profile view into Overview, Family, Timeline, and Sources
   tabs (previously everything rendered in one long scroll), with a header
   summary line (parents, spouse, child count). Renamed the sources panel from

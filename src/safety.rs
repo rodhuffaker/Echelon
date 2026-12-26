@@ -16,7 +16,6 @@ fn io_error(error: std::io::Error) -> rusqlite::Error {
 }
 
 pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()> {
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     connection.execute_batch("BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS _undo_action (
             id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, applied INTEGER NOT NULL DEFAULT 1
@@ -31,8 +30,15 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
             id INTEGER PRIMARY KEY CHECK(id=1), action_id INTEGER, replaying INTEGER NOT NULL DEFAULT 0
         );
         INSERT OR IGNORE INTO _undo_state(id) VALUES (1);
+        CREATE TABLE IF NOT EXISTS _undo_meta (
+            id INTEGER PRIMARY KEY CHECK(id=1), trigger_version INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO _undo_meta(id) VALUES (1);
     ")?;
     let result = (|| {
+        let trigger_version: i64 = connection.query_row(
+            "SELECT trigger_version FROM _undo_meta WHERE id=1", [], |row| row.get(0),
+        )?;
         for (table, column, kind) in [
             ("_undo_action", "created_at", "TEXT"),
             ("_undo_action", "summary", "TEXT"),
@@ -54,7 +60,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
         for (table, columns, keys) in [
             (
                 "person",
-                "id,name,birth_place,birth_date,death_date,death_place,sex",
+                "id,name,birth_place,birth_date,death_date,death_place,sex,favorite,notes",
                 "id",
             ),
             ("parent_child", "parent_id,child_id", "parent_id,child_id"),
@@ -65,6 +71,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 "id,kind,person_id,partner_id,date,place,source_id",
                 "id",
             ),
+            ("research_item", "id,person_id,text,done", "id"),
         ] {
             let value = |row: &str, column: &str| {
                 format!(
@@ -108,7 +115,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 ("DELETE", insert("OLD"), delete("OLD")),
                 ("UPDATE", update("OLD", "NEW"), update("NEW", "OLD")),
             ] {
-                if version < 6 {
+                if trigger_version < 2 {
                     connection.execute_batch(&format!(
                         "DROP TRIGGER IF EXISTS _undo_{table}_{operation};"
                     ))?;
@@ -124,7 +131,8 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 ))?;
             }
         }
-        connection.execute_batch("PRAGMA user_version=6; COMMIT;")
+        connection.execute("UPDATE _undo_meta SET trigger_version=2 WHERE id=1", [])?;
+        connection.execute_batch("COMMIT;")
     })();
     if result.is_err() {
         let _ = connection.execute_batch("ROLLBACK;");
@@ -160,6 +168,8 @@ fn change_description(table: &str, operation: &str) -> String {
                     ("birth_place", "Birth place"),
                     ("death_date", "Death date"),
                     ("death_place", "Death place"),
+                    ("favorite", "Favorite"),
+                    ("notes", "Notes"),
                 ]));
             }
             text
@@ -199,6 +209,13 @@ fn change_description(table: &str, operation: &str) -> String {
                     ("place", "Place"),
                     ("source_id", "Source ID"),
                 ]));
+            }
+            text
+        }
+        "research_item" => {
+            let mut text = format!("'{verb} research item: ' || {row}.text || ' for ' || {}", person("person_id"));
+            if operation == "UPDATE" {
+                text.push_str(&differences(&[("text", "Question"), ("done", "Completed")]));
             }
             text
         }

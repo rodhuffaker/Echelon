@@ -11,6 +11,9 @@ fn people() -> Vec<Person> {
             birth_date: None,
             death_date: None,
             death_place: None,
+            favorite: false,
+            notes: None,
+            research_items: Vec::new(),
         },
         Person {
             id: "I2".into(),
@@ -21,6 +24,9 @@ fn people() -> Vec<Person> {
             birth_date: None,
             death_date: None,
             death_place: None,
+            favorite: false,
+            notes: None,
+            research_items: Vec::new(),
         },
     ]
 }

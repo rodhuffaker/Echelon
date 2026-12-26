@@ -667,6 +667,9 @@ mod tests {
             birth_date: None,
             death_date: None,
             death_place: None,
+            favorite: false,
+            notes: None,
+            research_items: Vec::new(),
         }
     }
 
