@@ -392,6 +392,25 @@ fn multi_action_redo_is_atomic_if_a_later_action_fails() {
 }
 
 #[test]
+fn undo_person_deletion_restores_research_checklist_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("delete-research.ech")).unwrap();
+    let person = store.add_person("Research Person", None).unwrap();
+    let item = store
+        .add_research_item(&person.id, "Locate a birth record")
+        .unwrap();
+    store.set_research_item_done(&item.id, true).unwrap();
+
+    store.delete_person(&person.id).unwrap();
+    assert!(store.load_research_items(&person.id).unwrap().is_empty());
+    store.undo().unwrap();
+    let restored = store.load_research_items(&person.id).unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].text, "Locate a birth record");
+    assert!(restored[0].done);
+}
+
+#[test]
 fn schema_five_history_migration_keeps_old_edits_undoable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("old-history.ech");

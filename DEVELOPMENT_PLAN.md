@@ -1,0 +1,208 @@
+# Echelon Development Plan
+
+## Product goal
+
+Build Echelon into a dependable, local-first genealogy program for recording
+family relationships, documenting evidence, researching questions, exploring a
+tree, and sharing accurate reports. A user should be able to move from an
+unverified clue to a sourced conclusion without losing the original evidence
+or the history of how the conclusion changed.
+
+The app remains a standalone Rust desktop program with SQLite databases. It
+does not modify RootsMagic data. The roadmap favors data integrity and useful
+genealogy workflows over adding dashboard panels without a complete data path.
+
+## Where the project is now
+
+Echelon has people and alternate names, parent-child and spouse links, vital
+details, life events, sources, one source citation per event, per-person notes
+and research checklists, search, ancestor/descendant tree view, GEDCOM
+import/export, undo/redo, backups, themes, and SVG tree export. The latest
+stabilization run passed 96 tests with 1 ignored.
+
+The main limitations are structural: facts and citations are still relatively
+simple, dates and places are mostly free text, GEDCOM support is a focused
+subset, and there are no media attachments, merge workflow, printable reports,
+or installable release packages yet.
+
+## Delivery principles
+
+1. **Protect the family data.** Every schema change needs an upgrade path from
+   supported older databases. Imports, merges, deletions, and restores must be
+   atomic or recoverable. Never silently discard information during import or
+   export.
+2. **Keep original evidence.** Preserve the text as entered or imported even
+   when normalized dates, places, or names are added for search and display.
+3. **Separate claims from evidence.** A fact may have multiple sources, and a
+   source may support multiple facts. The app should make source quality and
+   uncertainty visible without presenting guesses as established facts.
+4. **Keep workflows local-first.** A normal research session should work with
+   local files and databases, without requiring an account or a network
+   connection.
+5. **Ship in complete slices.** Each milestone includes storage, UI, migration,
+   import/export behavior where relevant, and verification before moving on.
+
+## Roadmap
+
+### Milestone 1 — Stabilize the current foundation
+
+**Goal:** make the existing capabilities safe to extend.
+
+- [x] Add migration coverage for each supported schema version, including the
+      favorite, notes, and research-item upgrades.
+- [x] Verify that undo and redo cover every user-visible edit, including
+      cascading changes from person deletion and database imports.
+- [x] Add regression coverage for note/research drafts, search shortcuts,
+      timeline ordering, and the profile/sidebar flows.
+- [x] Establish a formatting baseline and apply it without unrelated source
+      churn.
+- [x] Add a short manual smoke-test checklist for opening, editing, importing,
+      backing up, restoring, and exporting a database.
+
+**Exit criteria:** the full test suite passes; old databases upgrade without
+data loss; import, undo, and restore failure paths leave a usable database.
+
+## Manual smoke checklist
+
+- [ ] Launch a clean install and create a database; confirm it opens after
+      restarting the app.
+- [ ] Open an older database, verify its people and links, edit a profile, then
+      undo and redo the edit.
+- [ ] Import a GEDCOM file, inspect its relationships, events, and sources, then
+      undo the import and redo it.
+- [ ] Create a backup, restore it as a separate database, and compare key people
+      and relationships.
+- [ ] Add and edit notes and research items, switch profiles, restart, and
+      confirm saved data remains attached to the intended person.
+- [ ] Export GEDCOM and a family tree SVG; open both outputs outside Echelon.
+- [ ] Check keyboard navigation, text scaling, and layout at a small window
+      size and at least one light and one dark theme.
+
+### Milestone 2 — Genealogy facts and evidence
+
+**Goal:** represent family history as sourced, uncertain claims rather than a
+small set of fields and one-source events.
+
+- [ ] Introduce a fact model for vital, relationship, residence, occupation,
+      education, migration, military, and other life claims.
+- [ ] Allow multiple citations per fact and multiple facts per source.
+- [ ] Record source type, author/creator, publication or repository details,
+      date, locator, transcription, and research notes.
+- [ ] Add source-quality and conclusion status values such as original,
+      derivative, authored, and uncertain; retain user-entered descriptions.
+- [ ] Represent date precision and qualifiers (exact, about, before, after,
+      between, and year-only) while preserving the raw date string.
+- [ ] Add structured places with hierarchy and coordinates while preserving
+      the original place text.
+- [ ] Show conflicting facts and their citations together on a profile.
+
+**Exit criteria:** a user can record two conflicting birth claims, cite each
+from different sources, and see both claims and their evidence without data
+being overwritten.
+
+### Milestone 3 — Relationships and family structure
+
+**Goal:** support the family structures people actually research.
+
+- [ ] Add relationship types for biological, adoptive, step, foster, guardian,
+      and other parent-child relationships.
+- [ ] Record relationship dates, places, notes, and citations.
+- [ ] Support partnerships beyond a single spouse label, including civil,
+      religious, informal, and unknown-status unions with dates and evidence.
+- [ ] Display half-siblings, step-relatives, multiple parents, and multiple
+      partnerships without implying a biological relationship where none is
+      recorded.
+- [ ] Add relationship validation and a review screen for cycles, impossible
+      dates, duplicate links, and contradictory data. Warnings must not
+      automatically rewrite a user's records.
+
+**Exit criteria:** profiles and trees show relationship type and uncertainty;
+users can correct links without deleting either person or losing citations.
+
+### Milestone 4 — Research and media workflow
+
+**Goal:** connect research tasks, sources, and files to the claims they support.
+
+- [ ] Add repositories and collections, then connect sources to where a user
+      found or accessed them.
+- [ ] Add reusable research tasks with person, family, place, and source links,
+      status, priority, due date, and completion notes.
+- [ ] Attach images, documents, audio, and video as managed media records with
+      captions, dates, people, places, and source links.
+- [ ] Provide thumbnails and a media viewer; warn before a linked file is
+      moved or becomes unavailable.
+- [ ] Add transcription and document notes, keeping the original file intact.
+- [ ] Add a research queue for unresolved questions and conflicting evidence.
+
+**Exit criteria:** a user can follow a task to a source and attached document,
+record what it proves, and mark the question resolved with a traceable history.
+
+### Milestone 5 — Interchange, merge, and data stewardship
+
+**Goal:** move family data between systems without flattening its meaning.
+
+- [ ] Expand GEDCOM 5.5.1 support with a documented supported-tag matrix and
+      round-trip fixtures for facts, citations, notes, media, relationships,
+      and dates.
+- [ ] Preserve unsupported or vendor-specific GEDCOM records for re-export
+      where practical; clearly report anything that cannot be preserved.
+- [ ] Add an import preview with record counts, conflicts, and duplicate
+      candidates before writing to a database.
+- [ ] Add duplicate comparison and a merge workflow that previews field,
+      relationship, citation, and media changes before commit.
+- [ ] Add database validation and repair tools with a backup before repair.
+- [ ] Add export privacy controls, especially for living people and private
+      notes/research data.
+
+**Exit criteria:** representative GEDCOM fixtures round-trip with no silent
+loss; import and merge show their effects before commit and can be undone or
+restored.
+
+### Milestone 6 — Exploration and publication
+
+**Goal:** help users understand and share the family history they have built.
+
+- [ ] Expand tree views for ancestors, descendants, hourglass, fan, and family
+      group charts with relationship labels and pedigree collapse handling.
+- [ ] Add a timeline that combines facts and events, distinguishes uncertainty,
+      and can filter by person, family, place, and source.
+- [ ] Add place browsing and maps for recorded events with geocoding that never
+      changes the original place text.
+- [ ] Add printable/exportable family group sheets, ancestor reports,
+      descendant reports, and source lists.
+- [ ] Add print-ready PDF and image exports with page sizing, privacy options,
+      and readable citations.
+
+**Exit criteria:** reports and charts include source citations, expose
+uncertainty, and can be exported without changing the database.
+
+### Milestone 7 — Release quality
+
+**Goal:** make Echelon straightforward to install, learn, and maintain.
+
+- [ ] Review keyboard navigation, screen-reader labels, contrast, scaling, and
+      small-window layouts.
+- [ ] Add in-app help for genealogy terms, source citations, import behavior,
+      backups, and privacy settings.
+- [ ] Package signed or verifiable desktop builds for the supported operating
+      systems, with upgrade and uninstall guidance.
+- [ ] Define a release checklist covering migrations, backup/restore, GEDCOM
+      fixtures, performance, and clean-install testing.
+- [ ] Publish a stable database compatibility policy and user-facing changelog.
+
+**Exit criteria:** a new user can install Echelon, create or import a database,
+research and cite facts, produce a report, and upgrade without losing data.
+
+## Immediate next work
+
+Milestone 1's automated checks and formatting baseline are complete. The manual
+smoke checklist is ready for a desktop release pass. Next, begin Milestone 2
+with a small, end-to-end fact-and-citation slice (for example, a sourced birth
+fact) before migrating every existing event at once.
+
+## Scope boundary
+
+Echelon is a genealogy research and publishing tool. It is not intended to be a
+general-purpose document editor, a social network, or an online tree host.
+Collaboration and synchronization can be considered after the local data model,
+merge behavior, and privacy controls are dependable.

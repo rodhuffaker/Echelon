@@ -566,3 +566,163 @@ fn marriage_gedcom_round_trip_keeps_childless_couples_dates_and_shared_children(
     );
     assert_eq!(imported.all_links().unwrap().len(), 2);
 }
+
+#[test]
+fn stale_schema_version_with_new_columns_upgrades_without_losing_profile_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partially-upgraded.ech");
+    let mut store = Store::open(&path).unwrap();
+    let person = store.add_person("Migration Person", None).unwrap();
+    store.set_favorite(&person.id, true).unwrap();
+    store
+        .update_notes(&person.id, Some("Keep this note"))
+        .unwrap();
+    drop(store);
+
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("DROP TABLE research_item; DROP TABLE _undo_meta; PRAGMA user_version=6;")
+        .unwrap();
+    drop(raw);
+
+    let mut store = Store::open_existing(&path).unwrap();
+    let people = store.load_people().unwrap();
+    assert_eq!(people[0].id, person.id);
+    assert!(people[0].favorite);
+    assert_eq!(people[0].notes.as_deref(), Some("Keep this note"));
+    store
+        .add_research_item(&person.id, "Check the 1910 census")
+        .unwrap();
+    drop(store);
+
+    let mut store = Store::open_existing(&path).unwrap();
+    assert_eq!(store.load_research_items(&person.id).unwrap().len(), 1);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 9);
+    store.undo().unwrap();
+    assert!(store.load_research_items(&person.id).unwrap().is_empty());
+}
+
+#[test]
+fn schema_v3_v7_and_v8_databases_upgrade_and_remain_reopenable() {
+    let dir = tempfile::tempdir().unwrap();
+    for version in [3, 7, 8] {
+        let path = dir.path().join(format!("version-{version}.ech"));
+        let person_columns = match version {
+            3 => {
+                "name TEXT NOT NULL,birth_place TEXT,birth_date TEXT,death_date TEXT,death_place TEXT,sex TEXT"
+            }
+            7 => {
+                "name TEXT NOT NULL,birth_place TEXT,birth_date TEXT,death_date TEXT,death_place TEXT,sex TEXT,favorite INTEGER NOT NULL DEFAULT 0"
+            }
+            _ => {
+                "name TEXT NOT NULL,birth_place TEXT,birth_date TEXT,death_date TEXT,death_place TEXT,sex TEXT,favorite INTEGER NOT NULL DEFAULT 0,notes TEXT"
+            }
+        };
+        let later_tables = if version >= 7 {
+            "CREATE TABLE source(id INTEGER PRIMARY KEY,title TEXT NOT NULL,detail TEXT);
+             CREATE TABLE event(id INTEGER PRIMARY KEY,kind TEXT NOT NULL,person_id INTEGER NOT NULL,partner_id INTEGER,date TEXT,place TEXT,source_id INTEGER);"
+        } else {
+            ""
+        };
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch(&format!(
+            "CREATE TABLE person(id INTEGER PRIMARY KEY,{person_columns});
+             CREATE TABLE parent_child(parent_id INTEGER,child_id INTEGER,PRIMARY KEY(parent_id,child_id));
+             CREATE TABLE alias(person_id INTEGER,value TEXT,PRIMARY KEY(person_id,value));
+             {later_tables}
+             INSERT INTO person(id,name) VALUES(1,'Version {version} Person');
+             PRAGMA user_version={version};"
+        )).unwrap();
+        drop(raw);
+
+        let mut store = Store::open_existing(&path).unwrap();
+        assert_eq!(
+            store.load_people().unwrap()[0].name,
+            format!("Version {version} Person")
+        );
+        let person = store.load_people().unwrap()[0].clone();
+        store
+            .add_research_item(&person.id, "Verify the source")
+            .unwrap();
+        drop(store);
+
+        let store = Store::open_existing(&path).unwrap();
+        assert_eq!(store.load_research_items(&person.id).unwrap().len(), 1);
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        let actual: i64 = raw
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(actual, 9);
+    }
+}
+
+#[test]
+fn research_checklist_changes_are_persistent_and_undoable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("research.ech");
+    let mut store = Store::open(&path).unwrap();
+    let person = store.add_person("Morgan Example", None).unwrap();
+    let item = store
+        .add_research_item(&person.id, "Check the 1900 census")
+        .unwrap();
+    store
+        .update_research_item(&item.id, "Find the 1900 census record")
+        .unwrap();
+    store.set_research_item_done(&item.id, true).unwrap();
+    assert_eq!(
+        store.load_research_items(&person.id).unwrap()[0].text,
+        "Find the 1900 census record"
+    );
+    assert!(store.load_research_items(&person.id).unwrap()[0].done);
+
+    store.delete_research_item(&item.id).unwrap();
+    assert!(store.load_research_items(&person.id).unwrap().is_empty());
+    store.undo().unwrap();
+    assert_eq!(
+        store.load_research_items(&person.id).unwrap()[0].id,
+        item.id
+    );
+    store.undo().unwrap();
+    assert!(!store.load_research_items(&person.id).unwrap()[0].done);
+    store.undo().unwrap();
+    assert_eq!(
+        store.load_research_items(&person.id).unwrap()[0].text,
+        "Check the 1900 census"
+    );
+    store.redo().unwrap();
+    store.redo().unwrap();
+    store.redo().unwrap();
+    assert!(store.load_research_items(&person.id).unwrap().is_empty());
+}
+
+#[test]
+fn favorite_and_person_note_changes_survive_restart_and_undo_redo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile-metadata.ech");
+    let mut store = Store::open(&path).unwrap();
+    let person = store.add_person("Profile Metadata", None).unwrap();
+    store.set_favorite(&person.id, true).unwrap();
+    store
+        .update_notes(&person.id, Some("Initial research note"))
+        .unwrap();
+    drop(store);
+
+    let mut store = Store::open_existing(&path).unwrap();
+    let people = store.load_people().unwrap();
+    let loaded = &people[0];
+    assert!(loaded.favorite);
+    assert_eq!(loaded.notes.as_deref(), Some("Initial research note"));
+    store.undo().unwrap();
+    assert_eq!(store.load_people().unwrap()[0].notes, None);
+    store.undo().unwrap();
+    assert!(!store.load_people().unwrap()[0].favorite);
+    store.redo().unwrap();
+    store.redo().unwrap();
+    let people = store.load_people().unwrap();
+    let loaded = &people[0];
+    assert!(loaded.favorite);
+    assert_eq!(loaded.notes.as_deref(), Some("Initial research note"));
+}

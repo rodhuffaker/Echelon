@@ -1392,10 +1392,16 @@ impl EchelonApp {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&person.name).size(34.0).strong());
-                let response = ui.add_enabled(
-                    self.store.is_some(),
-                    egui::Button::new(if person.favorite { "★" } else { "☆" }),
-                ).on_hover_text(if person.favorite { "Remove favorite" } else { "Add favorite" });
+                let response = ui
+                    .add_enabled(
+                        self.store.is_some(),
+                        egui::Button::new(if person.favorite { "★" } else { "☆" }),
+                    )
+                    .on_hover_text(if person.favorite {
+                        "Remove favorite"
+                    } else {
+                        "Add favorite"
+                    });
                 if response.clicked() {
                     favorite = Some(!person.favorite);
                 }
@@ -1441,7 +1447,11 @@ impl EchelonApp {
             if child_count > 0 {
                 parts.push(format!(
                     "{child_count} {}",
-                    if child_count == 1 { "child" } else { "children" }
+                    if child_count == 1 {
+                        "child"
+                    } else {
+                        "children"
+                    }
                 ));
             }
             if !parts.is_empty() {
@@ -1457,7 +1467,12 @@ impl EchelonApp {
                             person.favorite = favorite;
                         }
                         self.search_cache = None;
-                        self.notice = if favorite { "Added to favorites." } else { "Removed from favorites." }.into();
+                        self.notice = if favorite {
+                            "Added to favorites."
+                        } else {
+                            "Removed from favorites."
+                        }
+                        .into();
                     }
                     Err(error) => self.notice = format!("Could not update favorite: {error}"),
                 }
@@ -1466,7 +1481,9 @@ impl EchelonApp {
     }
 
     fn draw_profile_tab_bar(&mut self, ui: &mut egui::Ui, _pal: Palette, person: &Person) {
-        let open_research = self.store.as_ref()
+        let open_research = self
+            .store
+            .as_ref()
             .and_then(|store| store.load_research_items(&person.id).ok())
             .map(|items| items.iter().filter(|item| !item.done).count())
             .unwrap_or(0);
@@ -1476,10 +1493,24 @@ impl EchelonApp {
                 (ProfileTab::Family, "Family".to_owned()),
                 (ProfileTab::Timeline, "Timeline".to_owned()),
                 (ProfileTab::Sources, "Sources".to_owned()),
-                (ProfileTab::Notes, if person.notes.as_deref().is_some_and(|notes| !notes.trim().is_empty()) { "Notes •".into() } else { "Notes".into() }),
+                (
+                    ProfileTab::Notes,
+                    if person
+                        .notes
+                        .as_deref()
+                        .is_some_and(|notes| !notes.trim().is_empty())
+                    {
+                        "Notes •".into()
+                    } else {
+                        "Notes".into()
+                    },
+                ),
                 (ProfileTab::Research, format!("Research ({open_research})")),
             ] {
-                if ui.selectable_label(self.profile_tab == tab, label).clicked() {
+                if ui
+                    .selectable_label(self.profile_tab == tab, label)
+                    .clicked()
+                {
                     self.profile_tab = tab;
                 }
             }
@@ -1523,13 +1554,34 @@ impl EchelonApp {
                 ui.label("Death place (clear to remove)");
                 ui.text_edit_singleline(&mut self.edit_death_place);
                 ui.horizontal(|ui| {
-                    if ui.button("Save changes").clicked() { edit_action = Some("save"); }
-                    if ui.button("Cancel").clicked() { edit_action = Some("cancel"); }
+                    if ui.button("Save changes").clicked() {
+                        edit_action = Some("save");
+                    }
+                    if ui.button("Cancel").clicked() {
+                        edit_action = Some("cancel");
+                    }
                 });
             } else {
-                ui.label(format!("Sex: {}", person.sex.as_deref().unwrap_or("Not recorded")));
-                ui.label(format!("Birth: {} · {}", person.birth_date.as_deref().unwrap_or("Date not recorded"), person.birth_place.as_deref().unwrap_or("Place not recorded")));
-                ui.label(format!("Death: {} · {}", person.death_date.as_deref().unwrap_or("Date not recorded"), person.death_place.as_deref().unwrap_or("Place not recorded")));
+                ui.label(format!(
+                    "Sex: {}",
+                    person.sex.as_deref().unwrap_or("Not recorded")
+                ));
+                ui.label(format!(
+                    "Birth: {} · {}",
+                    person.birth_date.as_deref().unwrap_or("Date not recorded"),
+                    person
+                        .birth_place
+                        .as_deref()
+                        .unwrap_or("Place not recorded")
+                ));
+                ui.label(format!(
+                    "Death: {} · {}",
+                    person.death_date.as_deref().unwrap_or("Date not recorded"),
+                    person
+                        .death_place
+                        .as_deref()
+                        .unwrap_or("Place not recorded")
+                ));
                 ui.horizontal(|ui| {
                     if ui.button("Edit person").clicked() {
                         edit_action = Some("begin");
@@ -1568,8 +1620,13 @@ impl EchelonApp {
                 });
             }
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.new_alias).hint_text("Nickname or alternate spelling"));
-                if ui.button("Add name").clicked() { save_alias_requested = true; }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_alias)
+                        .hint_text("Nickname or alternate spelling"),
+                );
+                if ui.button("Add name").clicked() {
+                    save_alias_requested = true;
+                }
             });
         });
         if save_alias_requested {
@@ -2040,52 +2097,52 @@ impl EchelonApp {
                 .id_salt("research_source_list")
                 .max_height(420.0)
                 .show(ui, |ui| {
-            for source in matching_sources {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(&source.title).strong());
-                    if ui.small_button("Edit").clicked() {
-                        self.editing_source = Some(source.id.clone());
-                        self.source_title = source.title.clone();
-                        self.source_detail = source.detail.clone().unwrap_or_default();
-                    }
-                    if ui.small_button("Remove").clicked() {
-                        self.pending_delete_source = Some(source.id.clone());
-                    }
-                });
-                if self.editing_source.as_deref() == Some(source.id.as_str()) {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.source_title)
-                            .hint_text("Source title"),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.source_detail)
-                            .hint_text("Page, URL, repository"),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.button("Save source").clicked() {
-                            save_source = Some(source.id.clone());
+                    for source in matching_sources {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&source.title).strong());
+                            if ui.small_button("Edit").clicked() {
+                                self.editing_source = Some(source.id.clone());
+                                self.source_title = source.title.clone();
+                                self.source_detail = source.detail.clone().unwrap_or_default();
+                            }
+                            if ui.small_button("Remove").clicked() {
+                                self.pending_delete_source = Some(source.id.clone());
+                            }
+                        });
+                        if self.editing_source.as_deref() == Some(source.id.as_str()) {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.source_title)
+                                    .hint_text("Source title"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.source_detail)
+                                    .hint_text("Page, URL, repository"),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button("Save source").clicked() {
+                                    save_source = Some(source.id.clone());
+                                }
+                                if ui.small_button("Cancel").clicked() {
+                                    self.editing_source = None;
+                                }
+                            });
+                        } else if let Some(detail) = &source.detail {
+                            ui.small(detail);
                         }
-                        if ui.small_button("Cancel").clicked() {
-                            self.editing_source = None;
-                        }
-                    });
-                } else if let Some(detail) = &source.detail {
-                    ui.small(detail);
-                }
-                if self.pending_delete_source.as_deref() == Some(source.id.as_str()) {
-                    ui.label(
+                        if self.pending_delete_source.as_deref() == Some(source.id.as_str()) {
+                            ui.label(
                         "Remove this source? Events keep their details but lose this citation.",
                     );
-                    ui.horizontal(|ui| {
-                        if ui.button("Confirm remove source").clicked() {
-                            delete_source = Some(source.id.clone());
+                            ui.horizontal(|ui| {
+                                if ui.button("Confirm remove source").clicked() {
+                                    delete_source = Some(source.id.clone());
+                                }
+                                if ui.small_button("Keep source").clicked() {
+                                    self.pending_delete_source = None;
+                                }
+                            });
                         }
-                        if ui.small_button("Keep source").clicked() {
-                            self.pending_delete_source = None;
-                        }
-                    });
-                }
-            }
+                    }
                 });
             if self.editing_source.is_none() {
                 ui.separator();
@@ -2146,7 +2203,9 @@ impl EchelonApp {
     fn draw_profile_notes(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
         if self.notes_for.as_deref() != Some(person.id.as_str()) {
             self.notes_for = Some(person.id.clone());
-            self.note_text = self.note_drafts.get(&person.id)
+            self.note_text = self
+                .note_drafts
+                .get(&person.id)
                 .cloned()
                 .unwrap_or_else(|| person.notes.clone().unwrap_or_default());
         }
@@ -2174,7 +2233,8 @@ impl EchelonApp {
             }
         });
         if draft_changed {
-            self.note_drafts.insert(person.id.clone(), self.note_text.clone());
+            self.note_drafts
+                .insert(person.id.clone(), self.note_text.clone());
         }
         if save {
             self.save_note_draft(&person.id);
@@ -2182,9 +2242,15 @@ impl EchelonApp {
     }
 
     fn save_note_draft(&mut self, person_id: &str) {
-        let Some(notes) = self.note_drafts.get(person_id).cloned() else { return; };
-        let current = self.people.iter().find(|person| person.id == person_id)
-            .and_then(|person| person.notes.clone()).unwrap_or_default();
+        let Some(notes) = self.note_drafts.get(person_id).cloned() else {
+            return;
+        };
+        let current = self
+            .people
+            .iter()
+            .find(|person| person.id == person_id)
+            .and_then(|person| person.notes.clone())
+            .unwrap_or_default();
         if notes.trim() == current {
             self.note_drafts.remove(person_id);
             if self.notes_for.as_deref() == Some(person_id) {
@@ -2192,7 +2258,9 @@ impl EchelonApp {
             }
             return;
         }
-        let Some(store) = self.store.as_mut() else { return; };
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
         match store.update_notes(person_id, Some(&notes)) {
             Ok(()) => {
                 if let Some(person) = self.people.iter_mut().find(|person| person.id == person_id) {
@@ -2212,9 +2280,15 @@ impl EchelonApp {
     fn draw_profile_research(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
         if self.research_for.as_deref() != Some(person.id.as_str()) {
             self.research_for = Some(person.id.clone());
-            self.research_new = self.research_drafts.get(&person.id).cloned().unwrap_or_default();
+            self.research_new = self
+                .research_drafts
+                .get(&person.id)
+                .cloned()
+                .unwrap_or_default();
         }
-        let items = self.store.as_ref()
+        let items = self
+            .store
+            .as_ref()
             .and_then(|store| store.load_research_items(&person.id).ok())
             .unwrap_or_default();
         let mut add = false;
@@ -2233,10 +2307,16 @@ impl EchelonApp {
             for item in &items {
                 if self.editing_research.as_deref() == Some(item.id.as_str()) {
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.research_edit_text)
-                            .desired_width(ui.available_width() - 120.0));
-                        if ui.button("Save").clicked() { save_edit = Some(item.id.clone()); }
-                        if ui.small_button("Cancel").clicked() { self.editing_research = None; }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.research_edit_text)
+                                .desired_width(ui.available_width() - 120.0),
+                        );
+                        if ui.button("Save").clicked() {
+                            save_edit = Some(item.id.clone());
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            self.editing_research = None;
+                        }
                     });
                 } else {
                     ui.horizontal(|ui| {
@@ -2245,7 +2325,11 @@ impl EchelonApp {
                             toggle = Some((item.id.clone(), done));
                         }
                         let text = egui::RichText::new(&item.text);
-                        ui.label(if item.done { text.strikethrough() } else { text });
+                        ui.label(if item.done {
+                            text.strikethrough()
+                        } else {
+                            text
+                        });
                         if ui.small_button("Edit").clicked() {
                             self.editing_research = Some(item.id.clone());
                             self.research_edit_text = item.text.clone();
@@ -2258,12 +2342,18 @@ impl EchelonApp {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                let input = ui.add(egui::TextEdit::singleline(&mut self.research_new)
-                    .hint_text("Research question or next step…")
-                    .desired_width(ui.available_width() - 90.0));
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut self.research_new)
+                        .hint_text("Research question or next step…")
+                        .desired_width(ui.available_width() - 90.0),
+                );
                 draft_changed = input.changed();
-                if ui.add_enabled(self.store.is_some() && !self.research_new.trim().is_empty(),
-                    egui::Button::new("Add item")).clicked()
+                if ui
+                    .add_enabled(
+                        self.store.is_some() && !self.research_new.trim().is_empty(),
+                        egui::Button::new("Add item"),
+                    )
+                    .clicked()
                     || (input.has_focus()
                         && !self.research_new.trim().is_empty()
                         && ui.input(|input| input.key_pressed(egui::Key::Enter)))
@@ -2273,7 +2363,8 @@ impl EchelonApp {
             });
         });
         if draft_changed {
-            self.research_drafts.insert(person.id.clone(), self.research_new.clone());
+            self.research_drafts
+                .insert(person.id.clone(), self.research_new.clone());
         }
         if let Some(store) = self.store.as_mut() {
             if add {
@@ -2292,7 +2383,14 @@ impl EchelonApp {
             }
             if let Some((id, done)) = toggle {
                 match store.set_research_item_done(&id, done) {
-                    Ok(()) => self.notice = if done { "Research item completed." } else { "Research item reopened." }.into(),
+                    Ok(()) => {
+                        self.notice = if done {
+                            "Research item completed."
+                        } else {
+                            "Research item reopened."
+                        }
+                        .into()
+                    }
                     Err(error) => self.notice = format!("Could not update research item: {error}"),
                 }
             }
@@ -2301,7 +2399,11 @@ impl EchelonApp {
                     Ok(()) => {
                         if let Some(person) = self.people.iter_mut().find(|p| p.id == person.id) {
                             if let Some(current) = items.iter().find(|item| item.id == id) {
-                                if let Some(text) = person.research_items.iter_mut().find(|text| **text == current.text) {
+                                if let Some(text) = person
+                                    .research_items
+                                    .iter_mut()
+                                    .find(|text| **text == current.text)
+                                {
                                     *text = self.research_edit_text.trim().to_owned();
                                 }
                             }
@@ -3129,7 +3231,7 @@ impl EchelonApp {
                     search.request_focus();
                     self.focus_people_search = false;
                 }
-                let search_enter = search.has_focus()
+                let search_enter = (search.has_focus() || search.lost_focus())
                     && !self.query.trim().is_empty()
                     && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 if search.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -3137,7 +3239,9 @@ impl EchelonApp {
                 }
                 ui.add_space(8.0);
                 let favorite_count = self.people.iter().filter(|person| person.favorite).count();
-                let recent_count = self.people.iter()
+                let recent_count = self
+                    .people
+                    .iter()
                     .filter(|person| self.recent_people.contains(&person.id))
                     .count();
                 ui.horizontal(|ui| {
@@ -3162,25 +3266,38 @@ impl EchelonApp {
                     ui.label("No people yet. Add your first person on the right.");
                 } else {
                     self.refresh_search();
-                    let rows: Vec<_> = self.search_cache.as_ref().unwrap().1.iter()
+                    let rows: Vec<_> = self
+                        .search_cache
+                        .as_ref()
+                        .unwrap()
+                        .1
+                        .iter()
                         .filter(|(index, _)| match self.people_filter {
                             PeopleFilter::All => true,
                             PeopleFilter::Favorites => self.people[*index].favorite,
-                            PeopleFilter::Recent => self.recent_people.contains(&self.people[*index].id),
+                            PeopleFilter::Recent => {
+                                self.recent_people.contains(&self.people[*index].id)
+                            }
                         })
-                        .cloned().collect();
+                        .cloned()
+                        .collect();
                     if rows.is_empty() {
                         ui.label(match self.people_filter {
                             PeopleFilter::All => "No matches. Try a different spelling or place.",
-                            PeopleFilter::Favorites if self.query.trim().is_empty() => "No favorites yet. Mark someone with the star beside their name.",
+                            PeopleFilter::Favorites if self.query.trim().is_empty() => {
+                                "No favorites yet. Mark someone with the star beside their name."
+                            }
                             PeopleFilter::Favorites => "No favorite people match this search.",
-                            PeopleFilter::Recent if self.query.trim().is_empty() => "Profiles you open will appear here.",
+                            PeopleFilter::Recent if self.query.trim().is_empty() => {
+                                "Profiles you open will appear here."
+                            }
                             PeopleFilter::Recent => "No recent people match this search.",
                         });
                     }
                     let row_height = 82.0;
                     let mut clicked_person: Option<(String, Option<String>)> = if search_enter {
-                        rows.first().map(|(index, reason)| (self.people[*index].id.clone(), reason.clone()))
+                        rows.first()
+                            .map(|(index, reason)| (self.people[*index].id.clone(), reason.clone()))
                     } else {
                         None
                     };
@@ -3212,18 +3329,34 @@ impl EchelonApp {
                                     );
                                     text.wrap.max_rows = 2;
                                     ui.horizontal(|ui| {
-                                        if ui.add_sized(
-                                            [ui.available_width() - 35.0, 58.0],
-                                            egui::Button::selectable(
-                                                self.selected_id.as_deref() == Some(&person.id), text,
-                                            ),
-                                        ).clicked() {
-                                            clicked_person = Some((person.id.clone(), reason.clone()));
-                                        }
-                                        if ui.small_button(if person.favorite { "★" } else { "☆" })
-                                            .on_hover_text(if person.favorite { "Remove favorite" } else { "Add favorite" }).clicked()
+                                        if ui
+                                            .add_sized(
+                                                [ui.available_width() - 35.0, 58.0],
+                                                egui::Button::selectable(
+                                                    self.selected_id.as_deref() == Some(&person.id),
+                                                    text,
+                                                ),
+                                            )
+                                            .clicked()
                                         {
-                                            favorite_person = Some((person.id.clone(), !person.favorite));
+                                            clicked_person =
+                                                Some((person.id.clone(), reason.clone()));
+                                        }
+                                        if ui
+                                            .small_button(if person.favorite {
+                                                "★"
+                                            } else {
+                                                "☆"
+                                            })
+                                            .on_hover_text(if person.favorite {
+                                                "Remove favorite"
+                                            } else {
+                                                "Add favorite"
+                                            })
+                                            .clicked()
+                                        {
+                                            favorite_person =
+                                                Some((person.id.clone(), !person.favorite));
                                         }
                                     });
                                     // Reserve one fixed-height line so virtualization stays exact.
@@ -3253,13 +3386,22 @@ impl EchelonApp {
                         if let Some(store) = self.store.as_mut() {
                             match store.set_favorite(&id, favorite) {
                                 Ok(()) => {
-                                    if let Some(person) = self.people.iter_mut().find(|p| p.id == id) {
+                                    if let Some(person) =
+                                        self.people.iter_mut().find(|p| p.id == id)
+                                    {
                                         person.favorite = favorite;
                                     }
                                     self.search_cache = None;
-                                    self.notice = if favorite { "Added to favorites." } else { "Removed from favorites." }.into();
+                                    self.notice = if favorite {
+                                        "Added to favorites."
+                                    } else {
+                                        "Removed from favorites."
+                                    }
+                                    .into();
                                 }
-                                Err(error) => self.notice = format!("Could not update favorite: {error}"),
+                                Err(error) => {
+                                    self.notice = format!("Could not update favorite: {error}")
+                                }
                             }
                         }
                     }
@@ -3275,77 +3417,106 @@ impl EchelonApp {
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(pal.parchment).inner_margin(egui::Margin::symmetric(14, 10)))
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.parchment)
+                    .inner_margin(egui::Margin::symmetric(14, 10)),
+            )
             .show_inside(root, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (view, label) in [(MainView::Database, "Database"), (MainView::Profile, "Profile"), (MainView::Tree, "Tree view"), (MainView::RecentEdits, "Recent edits")] {
-                    if ui.selectable_label(self.view == view, label).clicked() { self.set_view(view); }
-                }
-            });
-            ui.separator();
-            if self.view == MainView::Database {
-                self.draw_database_picker(ui);
-            } else if self.view == MainView::RecentEdits {
-                self.draw_recent_edits(ui, pal);
-            } else if self.view == MainView::Tree {
-                self.draw_tree_view(ui, pal);
-            } else {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-            if self.adding_person || self.people.is_empty() {
-            card_frame(pal).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.heading("Add a person");
-                ui.label(
-                    egui::RichText::new("New people are saved to the current database.")
-                        .color(pal.muted),
-                );
-                ui.add_space(16.0);
-                ui.label("Name");
-                ui.add_sized(
-                    [360.0, 28.0],
-                    egui::TextEdit::singleline(&mut self.new_name).hint_text("e.g. Ada Lovelace"),
-                );
-                ui.add_space(8.0);
-                ui.label("Birth place (optional)");
-                ui.add_sized(
-                    [360.0, 28.0],
-                    egui::TextEdit::singleline(&mut self.new_place)
-                        .hint_text("e.g. London, England"),
-                );
-                ui.add_space(8.0);
-                ui.label("Sex (optional)");
-                egui::ComboBox::from_id_salt("new_sex_picker")
-                    .selected_text(if self.new_sex.is_empty() {
-                        "Not recorded"
-                    } else {
-                        self.new_sex.as_str()
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.new_sex, String::new(), "Not recorded");
-                        ui.selectable_value(&mut self.new_sex, "Male".into(), "Male");
-                        ui.selectable_value(&mut self.new_sex, "Female".into(), "Female");
+                ui.horizontal_wrapped(|ui| {
+                    for (view, label) in [
+                        (MainView::Database, "Database"),
+                        (MainView::Profile, "Profile"),
+                        (MainView::Tree, "Tree view"),
+                        (MainView::RecentEdits, "Recent edits"),
+                    ] {
+                        if ui.selectable_label(self.view == view, label).clicked() {
+                            self.set_view(view);
+                        }
+                    }
+                });
+                ui.separator();
+                if self.view == MainView::Database {
+                    self.draw_database_picker(ui);
+                } else if self.view == MainView::RecentEdits {
+                    self.draw_recent_edits(ui, pal);
+                } else if self.view == MainView::Tree {
+                    self.draw_tree_view(ui, pal);
+                } else {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if self.adding_person || self.people.is_empty() {
+                            card_frame(pal).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.heading("Add a person");
+                                ui.label(
+                                    egui::RichText::new(
+                                        "New people are saved to the current database.",
+                                    )
+                                    .color(pal.muted),
+                                );
+                                ui.add_space(16.0);
+                                ui.label("Name");
+                                ui.add_sized(
+                                    [360.0, 28.0],
+                                    egui::TextEdit::singleline(&mut self.new_name)
+                                        .hint_text("e.g. Ada Lovelace"),
+                                );
+                                ui.add_space(8.0);
+                                ui.label("Birth place (optional)");
+                                ui.add_sized(
+                                    [360.0, 28.0],
+                                    egui::TextEdit::singleline(&mut self.new_place)
+                                        .hint_text("e.g. London, England"),
+                                );
+                                ui.add_space(8.0);
+                                ui.label("Sex (optional)");
+                                egui::ComboBox::from_id_salt("new_sex_picker")
+                                    .selected_text(if self.new_sex.is_empty() {
+                                        "Not recorded"
+                                    } else {
+                                        self.new_sex.as_str()
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.new_sex,
+                                            String::new(),
+                                            "Not recorded",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.new_sex,
+                                            "Male".into(),
+                                            "Male",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.new_sex,
+                                            "Female".into(),
+                                            "Female",
+                                        );
+                                    });
+                                ui.add_space(12.0);
+                                if ui
+                                    .add_enabled(
+                                        self.store.is_some(),
+                                        egui::Button::new("Add person"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.save_person();
+                                }
+                                if !self.notice.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(&self.notice)
+                                            .color(pal.accent_deep)
+                                            .italics(),
+                                    );
+                                }
+                            });
+                        }
+                        self.draw_profile_dashboard(ui, pal);
                     });
-                ui.add_space(12.0);
-                if ui
-                    .add_enabled(self.store.is_some(), egui::Button::new("Add person"))
-                    .clicked()
-                {
-                    self.save_person();
-                }
-                if !self.notice.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(&self.notice)
-                            .color(pal.accent_deep)
-                            .italics(),
-                    );
                 }
             });
-            }
-            self.draw_profile_dashboard(ui, pal);
-            });
-            }
-        });
     }
 }
 
@@ -3548,40 +3719,89 @@ fn short_years(person: &echelon::Person) -> String {
 
 /// Truncate `text` to at most `max` characters, adding an ellipsis when cut.
 fn timeline_date_key(event: &echelon::Event) -> (i32, u8, u8, i64) {
-    let tokens: Vec<String> = event.date.as_deref().unwrap_or_default()
+    let tokens: Vec<String> = event
+        .date
+        .as_deref()
+        .unwrap_or_default()
         .to_ascii_uppercase()
         .split(|character: char| !character.is_ascii_alphanumeric())
         .filter(|token| !token.is_empty())
         .map(str::to_owned)
         .collect();
     let year_index = tokens.iter().position(|token| {
-        token.len() == 4 && token.parse::<i32>().is_ok_and(|year| (1000..=2999).contains(&year))
+        token.len() == 4
+            && token
+                .parse::<i32>()
+                .is_ok_and(|year| (1000..=2999).contains(&year))
     });
     let Some(year_index) = year_index else {
-        return (i32::MAX, 0, 0, event.id.trim_start_matches('E').parse().unwrap_or(i64::MAX));
+        return (
+            i32::MAX,
+            0,
+            0,
+            event.id.trim_start_matches('E').parse().unwrap_or(i64::MAX),
+        );
     };
     let year = tokens[year_index].parse().unwrap_or(i32::MAX);
-    let month_names = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
-    let named_month = tokens.iter().position(|token| month_names.contains(&token.as_str()));
+    let month_names = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    let named_month = tokens
+        .iter()
+        .position(|token| month_names.contains(&token.as_str()));
     let numeric_month = if named_month.is_none() {
-        [year_index.checked_sub(1), (year_index + 1 < tokens.len()).then_some(year_index + 1)]
-            .into_iter()
-            .flatten()
-            .find_map(|index| tokens[index].parse::<u8>().ok().filter(|month| (1..=12).contains(month)).map(|month| (index, month)))
+        [
+            year_index.checked_sub(1),
+            (year_index + 1 < tokens.len()).then_some(year_index + 1),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|index| {
+            tokens[index]
+                .parse::<u8>()
+                .ok()
+                .filter(|month| (1..=12).contains(month))
+                .map(|month| (index, month))
+        })
     } else {
         None
     };
     let month_index = named_month.or_else(|| numeric_month.map(|(index, _)| index));
-    let month = named_month.map(|index| month_names.iter().position(|name| *name == tokens[index]).unwrap() as u8 + 1)
-        .or_else(|| numeric_month.map(|(_, month)| month)).unwrap_or(0);
-    let day = month_index.and_then(|index| {
-        [index.checked_sub(1), (index + 1 < tokens.len()).then_some(index + 1)]
-            .into_iter().flatten().find_map(|candidate| {
-                if candidate == year_index { return None; }
-                tokens[candidate].parse::<u8>().ok().filter(|day| (1..=31).contains(day))
+    let month = named_month
+        .map(|index| {
+            month_names
+                .iter()
+                .position(|name| *name == tokens[index])
+                .unwrap() as u8
+                + 1
+        })
+        .or_else(|| numeric_month.map(|(_, month)| month))
+        .unwrap_or(0);
+    let day = month_index
+        .and_then(|index| {
+            [
+                index.checked_sub(1),
+                (index + 1 < tokens.len()).then_some(index + 1),
+            ]
+            .into_iter()
+            .flatten()
+            .find_map(|candidate| {
+                if candidate == year_index {
+                    return None;
+                }
+                tokens[candidate]
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|day| (1..=31).contains(day))
             })
-    }).unwrap_or(0);
-    (year, month, day, event.id.trim_start_matches('E').parse().unwrap_or(i64::MAX))
+        })
+        .unwrap_or(0);
+    (
+        year,
+        month,
+        day,
+        event.id.trim_start_matches('E').parse().unwrap_or(i64::MAX),
+    )
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -4361,6 +4581,76 @@ mod tests {
     }
 
     #[test]
+    fn people_search_shortcut_and_enter_open_a_research_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("quick-search.ech"));
+        app.new_name = "Ada Researcher".into();
+        app.save_person();
+        let id = app.selected_id.clone().unwrap();
+        app.store
+            .as_mut()
+            .unwrap()
+            .add_research_item(&id, "Find the census record")
+            .unwrap();
+        app.people = app.store.as_ref().unwrap().load_people().unwrap();
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Palette::default_theme());
+        let frame = |events: Vec<egui::Event>, app: &mut EchelonApp| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_app(ui),
+            )
+        };
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let _ = frame(vec![], &mut app);
+        let _ = frame(vec![key(egui::Key::K, egui::Modifiers::COMMAND)], &mut app);
+        let _ = frame(vec![egui::Event::Text("census".into())], &mut app);
+        let _ = frame(vec![key(egui::Key::Enter, egui::Modifiers::NONE)], &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id.as_str()));
+        assert_eq!(app.profile_tab, ProfileTab::Research);
+    }
+
+    #[test]
+    fn timeline_date_sort_handles_gedcom_and_iso_dates_and_unknown_dates() {
+        let event = |id: &str, date: Option<&str>| echelon::Event {
+            id: id.into(),
+            kind: "Event".into(),
+            person: "I1".into(),
+            partner: None,
+            date: date.map(str::to_owned),
+            place: None,
+            source: None,
+        };
+        let mut events = vec![
+            event("E1", Some("15 MAR 1875")),
+            event("E2", Some("1876-02-01")),
+            event("E3", None),
+            event("E4", Some("1876")),
+        ];
+        events.sort_by_key(timeline_date_key);
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.id.as_str())
+                .collect::<Vec<_>>(),
+            ["E1", "E4", "E2", "E3"]
+        );
+    }
+
+    #[test]
     fn window_edges_and_corners_request_native_resize_and_show_cursors() {
         use egui::{CursorIcon as C, ResizeDirection as D};
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
@@ -4833,6 +5123,48 @@ mod tests {
         click(&ctx, &mut app, alex_row);
         assert_ne!(app.selected_id.as_deref(), Some(second.as_str()));
         assert_eq!(app.profile_tab, ProfileTab::Overview);
+    }
+
+    #[test]
+    fn unsaved_note_and_research_drafts_follow_their_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("drafts.ech"));
+        app.new_name = "Person One".into();
+        app.save_person();
+        let first = app.selected_id.clone().unwrap();
+        app.new_name = "Person Two".into();
+        app.save_person();
+        let second = app.selected_id.clone().unwrap();
+        app.note_drafts
+            .insert(first.clone(), "Unfinished note".into());
+        app.research_drafts
+            .insert(first.clone(), "Find a record".into());
+
+        app.select_person(second);
+        app.select_person(first.clone());
+        let person = app
+            .people
+            .iter()
+            .find(|person| person.id == first)
+            .unwrap()
+            .clone();
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Palette::default_theme());
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                app.draw_profile_notes(ui, Palette::default_theme(), &person);
+                app.draw_profile_research(ui, Palette::default_theme(), &person);
+            },
+        );
+        assert_eq!(app.note_text, "Unfinished note");
+        assert_eq!(app.research_new, "Find a record");
     }
 
     #[test]
