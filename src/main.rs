@@ -23,6 +23,13 @@ struct EchelonApp {
     pending_delete_source: Option<String>,
     source_title: String,
     source_detail: String,
+    source_type: String,
+    source_creator: String,
+    source_publication: String,
+    source_repository: String,
+    source_date: String,
+    source_transcription: String,
+    source_research_notes: String,
     source_query: String,
     spouse_form_for: Option<String>,
     spouse_suggestions: Vec<(String, usize)>,
@@ -80,6 +87,23 @@ struct EchelonApp {
     research_drafts: std::collections::HashMap<String, String>,
     editing_research: Option<String>,
     research_edit_text: String,
+    fact_kind: String,
+    fact_value: String,
+    fact_date: String,
+    fact_date_qualifier: String,
+    fact_place: String,
+    fact_place_locality: String,
+    fact_place_region: String,
+    fact_place_country: String,
+    fact_place_latitude: String,
+    fact_place_longitude: String,
+    fact_note: String,
+    fact_status: String,
+    fact_source: Option<String>,
+    fact_source_query: String,
+    fact_citation_detail: String,
+    editing_fact: Option<String>,
+    fact_citing: Option<String>,
     tree_cache: Option<(String, echelon::tree::Layout)>,
     tree_labels: std::collections::HashMap<String, (String, String)>,
 }
@@ -100,6 +124,7 @@ enum ProfileTab {
     Sources,
     Notes,
     Research,
+    Facts,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -170,6 +195,13 @@ impl EchelonApp {
             pending_delete_source: None,
             source_title: String::new(),
             source_detail: String::new(),
+            source_type: String::new(),
+            source_creator: String::new(),
+            source_publication: String::new(),
+            source_repository: String::new(),
+            source_date: String::new(),
+            source_transcription: String::new(),
+            source_research_notes: String::new(),
             source_query: String::new(),
             spouse_form_for: None,
             spouse_suggestions: Vec::new(),
@@ -230,6 +262,23 @@ impl EchelonApp {
             research_drafts: std::collections::HashMap::new(),
             editing_research: None,
             research_edit_text: String::new(),
+            fact_kind: "Birth".into(),
+            fact_value: String::new(),
+            fact_date: String::new(),
+            fact_date_qualifier: "Exact".into(),
+            fact_place: String::new(),
+            fact_place_locality: String::new(),
+            fact_place_region: String::new(),
+            fact_place_country: String::new(),
+            fact_place_latitude: String::new(),
+            fact_place_longitude: String::new(),
+            fact_note: String::new(),
+            fact_status: "Working".into(),
+            fact_source: None,
+            fact_source_query: String::new(),
+            fact_citation_detail: String::new(),
+            editing_fact: None,
+            fact_citing: None,
             tree_cache: None,
             tree_labels: std::collections::HashMap::new(),
         }
@@ -243,6 +292,8 @@ impl EchelonApp {
         self.pending_delete_event = None;
         self.editing_source = None;
         self.pending_delete_source = None;
+        self.editing_fact = None;
+        self.fact_citing = None;
         self.parent_query.matches = None;
         self.spouse_query.matches = None;
         self.search_cache = None;
@@ -777,6 +828,8 @@ impl EchelonApp {
         self.note_drafts.clear();
         self.search_cache = None;
         self.editing_research = None;
+        self.editing_fact = None;
+        self.fact_citing = None;
         self.research_for = None;
         self.research_drafts.clear();
         self.research_new.clear();
@@ -878,6 +931,37 @@ impl EchelonApp {
         let sources = store
             .load_sources()
             .map_err(|error| format!("Cannot load sources: {error}"))?;
+        let fact_count = self
+            .people
+            .iter()
+            .try_fold(0usize, |count, person| {
+                store
+                    .load_facts(&person.id)
+                    .map(|facts| count + facts.len())
+            })
+            .map_err(|error| format!("Cannot check facts before export: {error}"))?;
+        if fact_count > 0 {
+            return Err(format!(
+                "GEDCOM export stopped: the current export path cannot preserve {fact_count} fact record(s) and their citations. The database was not changed."
+            ));
+        }
+        let enriched_source_count = sources
+            .iter()
+            .filter(|source| {
+                source.source_type.is_some()
+                    || source.creator.is_some()
+                    || source.publication.is_some()
+                    || source.repository.is_some()
+                    || source.source_date.is_some()
+                    || source.transcription.is_some()
+                    || source.research_notes.is_some()
+            })
+            .count();
+        if enriched_source_count > 0 {
+            return Err(format!(
+                "GEDCOM export stopped: the current export path cannot preserve metadata on {enriched_source_count} source record(s). The database was not changed."
+            ));
+        }
         let text = echelon::gedcom::write_with_data(
             &self.people,
             &self.links,
@@ -1377,6 +1461,7 @@ impl EchelonApp {
             ProfileTab::Sources => self.draw_profile_sources(ui, pal),
             ProfileTab::Notes => self.draw_profile_notes(ui, pal, &person),
             ProfileTab::Research => self.draw_profile_research(ui, pal, &person),
+            ProfileTab::Facts => self.draw_profile_facts(ui, pal, &person),
         }
     }
 
@@ -1506,6 +1591,7 @@ impl EchelonApp {
                     },
                 ),
                 (ProfileTab::Research, format!("Research ({open_research})")),
+                (ProfileTab::Facts, "Facts".to_owned()),
             ] {
                 if ui
                     .selectable_label(self.profile_tab == tab, label)
@@ -2082,17 +2168,23 @@ impl EchelonApp {
                     .desired_width(ui.available_width()),
             );
             let source_filter = self.source_query.trim().to_lowercase();
-            let matching_sources: Vec<_> = sources
-                .iter()
-                .filter(|source| {
-                    source_filter.is_empty()
-                        || source.title.to_lowercase().contains(&source_filter)
-                        || source
-                            .detail
-                            .as_deref()
-                            .is_some_and(|detail| detail.to_lowercase().contains(&source_filter))
-                })
-                .collect();
+            let matching_sources: Vec<_> =
+                sources
+                    .iter()
+                    .filter(|source| {
+                        source_filter.is_empty()
+                            || source.title.to_lowercase().contains(&source_filter)
+                            || source.detail.as_deref().is_some_and(|detail| {
+                                detail.to_lowercase().contains(&source_filter)
+                            })
+                            || source.creator.as_deref().is_some_and(|creator| {
+                                creator.to_lowercase().contains(&source_filter)
+                            })
+                            || source.repository.as_deref().is_some_and(|repository| {
+                                repository.to_lowercase().contains(&source_filter)
+                            })
+                    })
+                    .collect();
             egui::ScrollArea::vertical()
                 .id_salt("research_source_list")
                 .max_height(420.0)
@@ -2104,6 +2196,17 @@ impl EchelonApp {
                                 self.editing_source = Some(source.id.clone());
                                 self.source_title = source.title.clone();
                                 self.source_detail = source.detail.clone().unwrap_or_default();
+                                self.source_type = source.source_type.clone().unwrap_or_default();
+                                self.source_creator = source.creator.clone().unwrap_or_default();
+                                self.source_publication =
+                                    source.publication.clone().unwrap_or_default();
+                                self.source_repository =
+                                    source.repository.clone().unwrap_or_default();
+                                self.source_date = source.source_date.clone().unwrap_or_default();
+                                self.source_transcription =
+                                    source.transcription.clone().unwrap_or_default();
+                                self.source_research_notes =
+                                    source.research_notes.clone().unwrap_or_default();
                             }
                             if ui.small_button("Remove").clicked() {
                                 self.pending_delete_source = Some(source.id.clone());
@@ -2114,9 +2217,16 @@ impl EchelonApp {
                                 egui::TextEdit::singleline(&mut self.source_title)
                                     .hint_text("Source title"),
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.source_detail)
-                                    .hint_text("Page, URL, repository"),
+                            source_metadata_fields(
+                                ui,
+                                &mut self.source_detail,
+                                &mut self.source_type,
+                                &mut self.source_creator,
+                                &mut self.source_publication,
+                                &mut self.source_repository,
+                                &mut self.source_date,
+                                &mut self.source_transcription,
+                                &mut self.source_research_notes,
                             );
                             ui.horizontal(|ui| {
                                 if ui.button("Save source").clicked() {
@@ -2128,6 +2238,30 @@ impl EchelonApp {
                             });
                         } else if let Some(detail) = &source.detail {
                             ui.small(detail);
+                        }
+                        let metadata = [
+                            source.source_type.as_deref(),
+                            source.creator.as_deref(),
+                            source.publication.as_deref(),
+                            source.repository.as_deref(),
+                            source.source_date.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .filter(|value| !value.trim().is_empty())
+                        .collect::<Vec<_>>();
+                        if !metadata.is_empty() {
+                            ui.small(metadata.join(" · "));
+                        }
+                        if let Some(transcription) = &source.transcription {
+                            if !transcription.trim().is_empty() {
+                                ui.collapsing("Transcription", |ui| ui.label(transcription));
+                            }
+                        }
+                        if let Some(notes) = &source.research_notes {
+                            if !notes.trim().is_empty() {
+                                ui.collapsing("Research notes", |ui| ui.label(notes));
+                            }
                         }
                         if self.pending_delete_source.as_deref() == Some(source.id.as_str()) {
                             ui.label(
@@ -2152,10 +2286,16 @@ impl EchelonApp {
                         .hint_text("Title (book, record, archive…)")
                         .desired_width(ui.available_width()),
                 );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.source_detail)
-                        .hint_text("Page, URL, repository (optional)")
-                        .desired_width(ui.available_width()),
+                source_metadata_fields(
+                    ui,
+                    &mut self.source_detail,
+                    &mut self.source_type,
+                    &mut self.source_creator,
+                    &mut self.source_publication,
+                    &mut self.source_repository,
+                    &mut self.source_date,
+                    &mut self.source_transcription,
+                    &mut self.source_research_notes,
                 );
                 if ui
                     .add_enabled(self.store.is_some(), egui::Button::new("Add source"))
@@ -2167,17 +2307,45 @@ impl EchelonApp {
         });
         if let Some(store) = self.store.as_mut() {
             if add_source {
-                match store.add_source(&self.source_title, Some(&self.source_detail)) {
+                match store.add_source_with_metadata(
+                    &self.source_title,
+                    Some(&self.source_detail),
+                    Some(&self.source_type),
+                    Some(&self.source_creator),
+                    Some(&self.source_publication),
+                    Some(&self.source_repository),
+                    Some(&self.source_date),
+                    Some(&self.source_transcription),
+                    Some(&self.source_research_notes),
+                ) {
                     Ok(_) => {
                         self.source_title.clear();
                         self.source_detail.clear();
+                        self.source_type.clear();
+                        self.source_creator.clear();
+                        self.source_publication.clear();
+                        self.source_repository.clear();
+                        self.source_date.clear();
+                        self.source_transcription.clear();
+                        self.source_research_notes.clear();
                         self.notice = "Source added.".into();
                     }
                     Err(error) => self.notice = format!("Could not add source: {error}"),
                 }
             }
             if let Some(id) = save_source {
-                match store.update_source(&id, &self.source_title, Some(&self.source_detail)) {
+                match store.update_source_with_metadata(
+                    &id,
+                    &self.source_title,
+                    Some(&self.source_detail),
+                    Some(&self.source_type),
+                    Some(&self.source_creator),
+                    Some(&self.source_publication),
+                    Some(&self.source_repository),
+                    Some(&self.source_date),
+                    Some(&self.source_transcription),
+                    Some(&self.source_research_notes),
+                ) {
                     Ok(_) => {
                         self.editing_source = None;
                         self.notice = "Source updated.".into();
@@ -2274,6 +2442,456 @@ impl EchelonApp {
                 self.notice = "Person notes saved.".into();
             }
             Err(error) => self.notice = format!("Could not save notes: {error}"),
+        }
+    }
+
+    fn draw_profile_facts(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
+        let person_id = person.id.clone();
+        let (facts, sources) = self
+            .store
+            .as_ref()
+            .map(|store| {
+                (
+                    store.load_facts(&person.id).unwrap_or_default(),
+                    store.load_sources().unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
+        let mut add = false;
+        let mut save = None;
+        let mut delete = None;
+        let mut cite = None;
+        let mut remove_citation = None;
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Facts and evidence");
+            ui.label("Record each claim separately and attach every source that supports it.");
+            ui.add_space(10.0);
+            if facts.is_empty() {
+                ui.label("No claims recorded here yet. Existing vital details remain on Overview.");
+            }
+            for fact in &facts {
+                ui.separator();
+                if self.editing_fact.as_deref() == Some(fact.id.as_str()) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.fact_kind)
+                                .hint_text("Fact type")
+                                .desired_width(120.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.fact_value)
+                                .hint_text("Value")
+                                .desired_width(150.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.fact_date)
+                                .hint_text("Date as recorded")
+                                .desired_width(130.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.fact_place)
+                                .hint_text("Place as recorded")
+                                .desired_width(170.0),
+                        );
+                    });
+                    structured_place_fields(
+                        ui,
+                        &mut self.fact_place_locality,
+                        &mut self.fact_place_region,
+                        &mut self.fact_place_country,
+                        &mut self.fact_place_latitude,
+                        &mut self.fact_place_longitude,
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.fact_note).hint_text("Claim notes"),
+                    );
+                    fact_date_qualifier_picker(
+                        ui,
+                        ("edit_fact_date_qualifier", &fact.id),
+                        &mut self.fact_date_qualifier,
+                    );
+                    fact_status_picker(ui, ("edit_fact_status", &fact.id), &mut self.fact_status);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save fact").clicked() {
+                            save = Some(fact.id.clone());
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            self.editing_fact = None;
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&fact.kind).strong());
+                        ui.small(format!("Conclusion: {}", fact.status));
+                        if ui.small_button("Edit").clicked() {
+                            self.editing_fact = Some(fact.id.clone());
+                            self.fact_kind = fact.kind.clone();
+                            self.fact_value = fact.value.clone().unwrap_or_default();
+                            self.fact_date = fact.date.clone().unwrap_or_default();
+                            self.fact_date_qualifier = fact.date_qualifier.clone();
+                            self.fact_place = fact.place.clone().unwrap_or_default();
+                            self.fact_place_locality = fact
+                                .structured_place
+                                .as_ref()
+                                .and_then(|place| place.locality.clone())
+                                .unwrap_or_default();
+                            self.fact_place_region = fact
+                                .structured_place
+                                .as_ref()
+                                .and_then(|place| place.region.clone())
+                                .unwrap_or_default();
+                            self.fact_place_country = fact
+                                .structured_place
+                                .as_ref()
+                                .and_then(|place| place.country.clone())
+                                .unwrap_or_default();
+                            self.fact_place_latitude = fact
+                                .structured_place
+                                .as_ref()
+                                .and_then(|place| place.latitude)
+                                .map(|value| value.to_string())
+                                .unwrap_or_default();
+                            self.fact_place_longitude = fact
+                                .structured_place
+                                .as_ref()
+                                .and_then(|place| place.longitude)
+                                .map(|value| value.to_string())
+                                .unwrap_or_default();
+                            self.fact_note = fact.note.clone().unwrap_or_default();
+                            self.fact_status = fact.status.clone();
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            delete = Some(fact.id.clone());
+                        }
+                        if ui.small_button("Add citation").clicked() {
+                            self.fact_citing = Some(fact.id.clone());
+                            self.fact_source = None;
+                            self.fact_source_query.clear();
+                            self.fact_citation_detail.clear();
+                        }
+                    });
+                    let mut values = Vec::new();
+                    if let Some(value) = fact.value.as_deref() {
+                        values.push(value.to_owned());
+                    }
+                    if let Some(date) = fact.date.as_deref() {
+                        let date = if fact.date_qualifier == "Exact" {
+                            date.to_owned()
+                        } else {
+                            format!("{} {date}", fact.date_qualifier)
+                        };
+                        values.push(date);
+                    }
+                    if let Some(place) = fact.place.as_deref() {
+                        values.push(place.to_owned());
+                    }
+                    let values = values.join(" · ");
+                    if !values.is_empty() {
+                        ui.label(values);
+                    }
+                    if let Some(place) = &fact.structured_place {
+                        let hierarchy = [
+                            place.locality.as_deref(),
+                            place.region.as_deref(),
+                            place.country.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                        let coordinates = match (place.latitude, place.longitude) {
+                            (Some(latitude), Some(longitude)) => {
+                                format!("{latitude:.5}, {longitude:.5}")
+                            }
+                            (Some(latitude), None) => format!("lat {latitude:.5}"),
+                            (None, Some(longitude)) => format!("lon {longitude:.5}"),
+                            (None, None) => String::new(),
+                        };
+                        let summary = [hierarchy, coordinates]
+                            .into_iter()
+                            .filter(|part| !part.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        if !summary.is_empty() {
+                            ui.small(format!("Structured place: {summary}"));
+                        }
+                    }
+                    if let Some(note) = &fact.note {
+                        ui.small(note);
+                    }
+                    if fact.citations.is_empty() {
+                        ui.small("No sources cited yet.");
+                    } else {
+                        for citation in &fact.citations {
+                            let title = sources
+                                .iter()
+                                .find(|source| source.id == citation.source)
+                                .map(|source| source.title.as_str())
+                                .unwrap_or(citation.source.as_str());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.small(format!("Source: {title}"));
+                                if let Some(detail) = &citation.detail {
+                                    ui.small(detail);
+                                }
+                                if ui.small_button("Remove citation").clicked() {
+                                    remove_citation =
+                                        Some((fact.id.clone(), citation.source.clone()));
+                                }
+                            });
+                        }
+                    }
+                }
+                if self.fact_citing.as_deref() == Some(fact.id.as_str()) {
+                    ui.horizontal_wrapped(|ui| {
+                        source_picker(
+                            ui,
+                            ("fact_source", &fact.id),
+                            &sources,
+                            &mut self.fact_source,
+                            &mut self.fact_source_query,
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.fact_citation_detail)
+                                .hint_text("Page or citation detail")
+                                .desired_width(180.0),
+                        );
+                        if ui
+                            .add_enabled(
+                                self.fact_source.is_some(),
+                                egui::Button::new("Cite source"),
+                            )
+                            .clicked()
+                        {
+                            cite = Some(fact.id.clone());
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            self.fact_citing = None;
+                        }
+                    });
+                }
+            }
+            if self.editing_fact.is_none() {
+                ui.separator();
+                ui.label(egui::RichText::new("Add a fact claim").strong());
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.fact_kind)
+                            .hint_text("Type (Birth…)")
+                            .desired_width(120.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.fact_value)
+                            .hint_text("Value")
+                            .desired_width(150.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.fact_date)
+                            .hint_text("Date as recorded")
+                            .desired_width(130.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.fact_place)
+                            .hint_text("Place as recorded")
+                            .desired_width(170.0),
+                    );
+                });
+                structured_place_fields(
+                    ui,
+                    &mut self.fact_place_locality,
+                    &mut self.fact_place_region,
+                    &mut self.fact_place_country,
+                    &mut self.fact_place_latitude,
+                    &mut self.fact_place_longitude,
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.fact_note)
+                        .hint_text("Why this claim matters or remains uncertain"),
+                );
+                fact_date_qualifier_picker(
+                    ui,
+                    "new_fact_date_qualifier",
+                    &mut self.fact_date_qualifier,
+                );
+                fact_status_picker(ui, "new_fact_status", &mut self.fact_status);
+                ui.horizontal_wrapped(|ui| {
+                    source_picker(
+                        ui,
+                        "new_fact_source",
+                        &sources,
+                        &mut self.fact_source,
+                        &mut self.fact_source_query,
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.fact_citation_detail)
+                            .hint_text("Page or citation detail")
+                            .desired_width(180.0),
+                    );
+                    if ui
+                        .add_enabled(
+                            self.store.is_some() && !self.fact_kind.trim().is_empty(),
+                            egui::Button::new("Add fact"),
+                        )
+                        .clicked()
+                    {
+                        add = true;
+                    }
+                });
+            }
+        });
+
+        let structured_place_result = structured_place_from_inputs(
+            &self.fact_place_locality,
+            &self.fact_place_region,
+            &self.fact_place_country,
+            &self.fact_place_latitude,
+            &self.fact_place_longitude,
+        );
+        if let Some(store) = self.store.as_mut() {
+            if add {
+                let place = match &structured_place_result {
+                    Ok(place) => place.as_ref(),
+                    Err(error) => {
+                        self.notice = format!("Could not add fact: {error}");
+                        None
+                    }
+                };
+                if structured_place_result.is_ok() {
+                    match store.add_fact_with_place_details(
+                        &person_id,
+                        &self.fact_kind,
+                        Some(&self.fact_value),
+                        Some(&self.fact_date),
+                        &self.fact_date_qualifier,
+                        Some(&self.fact_place),
+                        place,
+                        Some(&self.fact_note),
+                        &self.fact_status,
+                        self.fact_source.as_deref(),
+                        Some(&self.fact_citation_detail),
+                    ) {
+                        Ok(fact) => {
+                            if let Some(person) = self
+                                .people
+                                .iter_mut()
+                                .find(|person| person.id == fact.person)
+                            {
+                                person.fact_texts.push(fact_search_text(&fact));
+                            }
+                            self.search_cache = None;
+                            self.fact_kind = "Birth".into();
+                            self.fact_value.clear();
+                            self.fact_date.clear();
+                            self.fact_date_qualifier = "Exact".into();
+                            self.fact_place.clear();
+                            self.fact_place_locality.clear();
+                            self.fact_place_region.clear();
+                            self.fact_place_country.clear();
+                            self.fact_place_latitude.clear();
+                            self.fact_place_longitude.clear();
+                            self.fact_note.clear();
+                            self.fact_status = "Working".into();
+                            self.fact_source = None;
+                            self.fact_source_query.clear();
+                            self.fact_citation_detail.clear();
+                            self.notice = "Fact added.".into();
+                        }
+                        Err(error) => self.notice = format!("Could not add fact: {error}"),
+                    }
+                }
+            }
+            if let Some(id) = save {
+                let place = match &structured_place_result {
+                    Ok(place) => place.as_ref(),
+                    Err(error) => {
+                        self.notice = format!("Could not update fact: {error}");
+                        None
+                    }
+                };
+                if structured_place_result.is_ok() {
+                    match store.update_fact_with_place_details(
+                        &id,
+                        &self.fact_kind,
+                        Some(&self.fact_value),
+                        Some(&self.fact_date),
+                        &self.fact_date_qualifier,
+                        Some(&self.fact_place),
+                        place,
+                        Some(&self.fact_note),
+                        &self.fact_status,
+                    ) {
+                        Ok(()) => {
+                            if let Some(person) =
+                                self.people.iter_mut().find(|person| person.id == person_id)
+                            {
+                                if let Some(fact) = facts.iter().find(|fact| fact.id == id) {
+                                    if let Some(index) = person
+                                        .fact_texts
+                                        .iter()
+                                        .position(|text| text == &fact_search_text(fact))
+                                    {
+                                        let mut updated = fact.clone();
+                                        updated.kind = self.fact_kind.trim().to_owned();
+                                        updated.value = clean_fact_text(&self.fact_value);
+                                        updated.date = clean_fact_text(&self.fact_date);
+                                        updated.date_qualifier = self.fact_date_qualifier.clone();
+                                        updated.place = clean_fact_text(&self.fact_place);
+                                        updated.structured_place = structured_place_result
+                                            .as_ref()
+                                            .ok()
+                                            .and_then(|place| place.clone());
+                                        updated.note = clean_fact_text(&self.fact_note);
+                                        updated.status = self.fact_status.clone();
+                                        person.fact_texts[index] = fact_search_text(&updated);
+                                    }
+                                }
+                            }
+                            self.search_cache = None;
+                            self.editing_fact = None;
+                            self.notice = "Fact updated.".into();
+                        }
+                        Err(error) => self.notice = format!("Could not update fact: {error}"),
+                    }
+                }
+            }
+            if let Some(id) = delete {
+                match store.delete_fact(&id) {
+                    Ok(()) => {
+                        if let Some(person) =
+                            self.people.iter_mut().find(|person| person.id == person_id)
+                        {
+                            if let Some(fact) = facts.iter().find(|fact| fact.id == id) {
+                                person
+                                    .fact_texts
+                                    .retain(|text| text != &fact_search_text(fact));
+                            }
+                        }
+                        self.search_cache = None;
+                        self.notice = "Fact deleted.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not delete fact: {error}"),
+                }
+            }
+            if let Some(id) = cite {
+                if let Some(source) = self.fact_source.as_deref() {
+                    match store.add_fact_citation(&id, source, Some(&self.fact_citation_detail)) {
+                        Ok(()) => {
+                            self.fact_citing = None;
+                            self.fact_source = None;
+                            self.fact_source_query.clear();
+                            self.fact_citation_detail.clear();
+                            self.notice = "Fact citation added.".into();
+                        }
+                        Err(error) => self.notice = format!("Could not cite fact: {error}"),
+                    }
+                }
+            }
+            if let Some((fact, source)) = remove_citation {
+                match store.delete_fact_citation(&fact, &source) {
+                    Ok(()) => self.notice = "Fact citation removed.".into(),
+                    Err(error) => self.notice = format!("Could not remove citation: {error}"),
+                }
+            }
         }
     }
 
@@ -3635,6 +4253,162 @@ fn person_picker(
         .response
 }
 
+fn fact_status_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, status: &mut String) {
+    ui.horizontal(|ui| {
+        ui.label("Conclusion status");
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(status.as_str())
+            .show_ui(ui, |ui| {
+                for value in ["Working", "Supported", "Disputed", "Rejected"] {
+                    ui.selectable_value(status, value.to_owned(), value);
+                }
+            });
+    });
+}
+
+fn fact_date_qualifier_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, qualifier: &mut String) {
+    ui.horizontal(|ui| {
+        ui.label("Date qualifier");
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(qualifier.as_str())
+            .show_ui(ui, |ui| {
+                for value in ["Exact", "About", "Before", "After", "Between", "Year only"] {
+                    ui.selectable_value(qualifier, value.to_owned(), value);
+                }
+            });
+        if qualifier == "Between" {
+            ui.small("Enter both bounds in the date field");
+        }
+    });
+}
+
+fn structured_place_fields(
+    ui: &mut egui::Ui,
+    locality: &mut String,
+    region: &mut String,
+    country: &mut String,
+    latitude: &mut String,
+    longitude: &mut String,
+) {
+    ui.collapsing("Structured place (optional)", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(locality).hint_text("Locality"));
+            ui.add(egui::TextEdit::singleline(region).hint_text("Region or state"));
+            ui.add(egui::TextEdit::singleline(country).hint_text("Country"));
+        });
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(latitude).hint_text("Latitude"));
+            ui.add(egui::TextEdit::singleline(longitude).hint_text("Longitude"));
+            ui.small("Latitude −90 to 90, longitude −180 to 180");
+        });
+    });
+}
+
+fn structured_place_from_inputs(
+    locality: &str,
+    region: &str,
+    country: &str,
+    latitude: &str,
+    longitude: &str,
+) -> Result<Option<echelon::StructuredPlace>, String> {
+    let latitude = parse_optional_coordinate(latitude, "Latitude")?;
+    let longitude = parse_optional_coordinate(longitude, "Longitude")?;
+    let place = echelon::StructuredPlace {
+        locality: clean_fact_text(locality),
+        region: clean_fact_text(region),
+        country: clean_fact_text(country),
+        latitude,
+        longitude,
+    };
+    let has_details = place.locality.is_some()
+        || place.region.is_some()
+        || place.country.is_some()
+        || place.latitude.is_some()
+        || place.longitude.is_some();
+    Ok(has_details.then_some(place))
+}
+
+fn parse_optional_coordinate(value: &str, label: &str) -> Result<Option<f64>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let coordinate = value
+        .parse::<f64>()
+        .map_err(|_| format!("{label} must be a number"))?;
+    if !coordinate.is_finite() {
+        return Err(format!("{label} must be a finite number"));
+    }
+    let range = if label == "Latitude" {
+        -90.0..=90.0
+    } else {
+        -180.0..=180.0
+    };
+    if !range.contains(&coordinate) {
+        return Err(format!("{label} is outside its valid range"));
+    }
+    Ok(Some(coordinate))
+}
+
+fn source_metadata_fields(
+    ui: &mut egui::Ui,
+    detail: &mut String,
+    source_type: &mut String,
+    creator: &mut String,
+    publication: &mut String,
+    repository: &mut String,
+    source_date: &mut String,
+    transcription: &mut String,
+    research_notes: &mut String,
+) {
+    ui.add(
+        egui::TextEdit::singleline(source_type)
+            .hint_text("Source type (census, register, letter…)")
+            .desired_width(ui.available_width()),
+    );
+    ui.add(
+        egui::TextEdit::singleline(creator)
+            .hint_text("Author or creator")
+            .desired_width(ui.available_width()),
+    );
+    ui.add(
+        egui::TextEdit::singleline(publication)
+            .hint_text("Publication or collection")
+            .desired_width(ui.available_width()),
+    );
+    ui.add(
+        egui::TextEdit::singleline(repository)
+            .hint_text("Repository or archive")
+            .desired_width(ui.available_width()),
+    );
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(source_date)
+                .hint_text("Source date")
+                .desired_width(150.0),
+        );
+        ui.add(
+            egui::TextEdit::singleline(detail)
+                .hint_text("Page or locator")
+                .desired_width(ui.available_width()),
+        );
+    });
+    ui.label("Transcription");
+    ui.add(
+        egui::TextEdit::multiline(transcription)
+            .hint_text("Transcribe the relevant passage")
+            .desired_rows(3)
+            .desired_width(ui.available_width()),
+    );
+    ui.label("Research notes");
+    ui.add(
+        egui::TextEdit::multiline(research_notes)
+            .hint_text("How this source was found or interpreted")
+            .desired_rows(2)
+            .desired_width(ui.available_width()),
+    );
+}
+
 fn source_picker(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
@@ -3718,6 +4492,38 @@ fn short_years(person: &echelon::Person) -> String {
 }
 
 /// Truncate `text` to at most `max` characters, adding an ellipsis when cut.
+fn clean_fact_text(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn fact_search_text(fact: &echelon::Fact) -> String {
+    let mut values = vec![
+        Some(fact.kind.as_str()),
+        fact.value.as_deref(),
+        fact.date.as_deref(),
+        fact.place.as_deref(),
+        fact.note.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    if let Some(place) = &fact.structured_place {
+        values.extend(
+            [
+                place.locality.as_deref(),
+                place.region.as_deref(),
+                place.country.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned),
+        );
+    }
+    values.join(" ")
+}
+
 fn timeline_date_key(event: &echelon::Event) -> (i32, u8, u8, i64) {
     let tokens: Vec<String> = event
         .date
@@ -5097,6 +5903,7 @@ mod tests {
             ("Sources", ProfileTab::Sources),
             ("Notes", ProfileTab::Notes),
             ("Research", ProfileTab::Research),
+            ("Facts", ProfileTab::Facts),
         ] {
             let output = frame(&ctx, &mut app, vec![]);
             let position = labels(&output)
@@ -5165,6 +5972,104 @@ mod tests {
         );
         assert_eq!(app.note_text, "Unfinished note");
         assert_eq!(app.research_new, "Find a record");
+    }
+
+    #[test]
+    fn facts_tab_adds_a_sourced_claim_and_displays_its_citation() {
+        fn labels(shape: &egui::epaint::Shape, output: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => output.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        labels(shape, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn frame(
+            ctx: &egui::Context,
+            app: &mut EchelonApp,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_app(ui),
+            )
+        }
+        fn click(ctx: &egui::Context, app: &mut EchelonApp, pos: egui::Pos2) {
+            for pressed in [true, false] {
+                frame(
+                    ctx,
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("facts-ui.ech"));
+        app.new_name = "Evidence Person".into();
+        app.save_person();
+        let person_id = app.selected_id.clone().unwrap();
+        let source = app
+            .store
+            .as_mut()
+            .unwrap()
+            .add_source("Birth register", Some("County archive"))
+            .unwrap();
+        app.profile_tab = ProfileTab::Facts;
+        app.fact_date = "12 MAR 1875".into();
+        app.fact_place = "Phoenix".into();
+        app.fact_source = Some(source.id.clone());
+        app.fact_citation_detail = "Page 18".into();
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Palette::default_theme());
+        let output = frame(&ctx, &mut app, vec![]);
+        let mut text = Vec::new();
+        for shape in &output.shapes {
+            labels(&shape.shape, &mut text);
+        }
+        let button = text
+            .iter()
+            .find(|(label, _)| label == "Add fact")
+            .unwrap()
+            .1;
+        click(&ctx, &mut app, button);
+
+        let facts = app.store.as_ref().unwrap().load_facts(&person_id).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].kind, "Birth");
+        assert_eq!(facts[0].date.as_deref(), Some("12 MAR 1875"));
+        assert_eq!(facts[0].citations[0].source, source.id);
+        let output = frame(&ctx, &mut app, vec![]);
+        let mut text = Vec::new();
+        for shape in &output.shapes {
+            labels(&shape.shape, &mut text);
+        }
+        assert!(
+            text.iter()
+                .any(|(label, _)| label.contains("Birth register"))
+        );
+        assert!(text.iter().any(|(label, _)| label.contains("Page 18")));
     }
 
     #[test]
@@ -5498,6 +6403,7 @@ mod tests {
                 favorite: false,
                 notes: None,
                 research_items: Vec::new(),
+                fact_texts: Vec::new(),
             })
             .collect();
         app.links = (1..10_000)

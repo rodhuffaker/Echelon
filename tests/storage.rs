@@ -423,12 +423,28 @@ fn deleting_source_keeps_events_but_clears_citation() {
     let ev = store
         .add_event("Baptism", &p.id, None, None, None, Some(&src.id))
         .unwrap();
+    let fact = store
+        .add_fact(
+            &p.id,
+            "Birth",
+            None,
+            Some("12 MAR 1890"),
+            None,
+            None,
+            Some(&src.id),
+            Some("register entry"),
+        )
+        .unwrap();
     store.delete_source(&src.id).unwrap();
     let events = store.load_events().unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].id, ev.id);
     assert_eq!(events[0].source, None);
+    assert!(store.load_facts(&p.id).unwrap()[0].citations.is_empty());
     assert!(store.load_sources().unwrap().is_empty());
+    store.undo().unwrap();
+    assert_eq!(store.load_facts(&p.id).unwrap()[0].id, fact.id);
+    assert_eq!(store.load_facts(&p.id).unwrap()[0].citations.len(), 1);
 }
 
 #[test]
@@ -600,7 +616,7 @@ fn stale_schema_version_with_new_columns_upgrades_without_losing_profile_data() 
     let version: i64 = raw
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 14);
     store.undo().unwrap();
     assert!(store.load_research_items(&person.id).unwrap().is_empty());
 }
@@ -608,7 +624,7 @@ fn stale_schema_version_with_new_columns_upgrades_without_losing_profile_data() 
 #[test]
 fn schema_v3_v7_and_v8_databases_upgrade_and_remain_reopenable() {
     let dir = tempfile::tempdir().unwrap();
-    for version in [3, 7, 8] {
+    for version in [3, 7, 8, 9] {
         let path = dir.path().join(format!("version-{version}.ech"));
         let person_columns = match version {
             3 => {
@@ -627,12 +643,18 @@ fn schema_v3_v7_and_v8_databases_upgrade_and_remain_reopenable() {
         } else {
             ""
         };
+        let research_table = if version >= 9 {
+            "CREATE TABLE research_item(id INTEGER PRIMARY KEY,person_id INTEGER NOT NULL,text TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0);"
+        } else {
+            ""
+        };
         let raw = rusqlite::Connection::open(&path).unwrap();
         raw.execute_batch(&format!(
             "CREATE TABLE person(id INTEGER PRIMARY KEY,{person_columns});
              CREATE TABLE parent_child(parent_id INTEGER,child_id INTEGER,PRIMARY KEY(parent_id,child_id));
              CREATE TABLE alias(person_id INTEGER,value TEXT,PRIMARY KEY(person_id,value));
              {later_tables}
+             {research_table}
              INSERT INTO person(id,name) VALUES(1,'Version {version} Person');
              PRAGMA user_version={version};"
         )).unwrap();
@@ -655,7 +677,7 @@ fn schema_v3_v7_and_v8_databases_upgrade_and_remain_reopenable() {
         let actual: i64 = raw
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(actual, 9);
+        assert_eq!(actual, 14);
     }
 }
 
@@ -725,4 +747,72 @@ fn favorite_and_person_note_changes_survive_restart_and_undo_redo() {
     let loaded = &people[0];
     assert!(loaded.favorite);
     assert_eq!(loaded.notes.as_deref(), Some("Initial research note"));
+}
+
+#[test]
+fn facts_support_multiple_citations_search_and_atomic_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("facts.ech")).unwrap();
+    let person = store.add_person("Evidence Example", None).unwrap();
+    let first = store
+        .add_source("Birth register", Some("County archive"))
+        .unwrap();
+    let second = store
+        .add_source("Family Bible", Some("Private collection"))
+        .unwrap();
+    let fact = store
+        .add_fact(
+            &person.id,
+            "Birth",
+            None,
+            Some("12 MAR 1875"),
+            Some("Phoenix"),
+            Some("The register gives the date; the family record confirms the place."),
+            Some(&first.id),
+            Some("Page 18"),
+        )
+        .unwrap();
+    store
+        .add_fact_citation(&fact.id, &second.id, Some("Birth entry"))
+        .unwrap();
+
+    let facts = store.load_facts(&person.id).unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].citations.len(), 2);
+    assert_eq!(facts[0].citations[0].detail.as_deref(), Some("Page 18"));
+    let people = store.load_people().unwrap();
+    assert!(
+        echelon::search(&people, "birth 1875 phoenix")[0]
+            .reason
+            .contains("fact")
+    );
+
+    store.delete_fact_citation(&fact.id, &second.id).unwrap();
+    assert_eq!(store.load_facts(&person.id).unwrap()[0].citations.len(), 1);
+    store.undo().unwrap();
+    assert_eq!(store.load_facts(&person.id).unwrap()[0].citations.len(), 2);
+    store
+        .update_fact(
+            &fact.id,
+            "Birth",
+            None,
+            Some("13 MAR 1875"),
+            Some("Phoenix"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store.load_facts(&person.id).unwrap()[0].date.as_deref(),
+        Some("13 MAR 1875")
+    );
+    store.undo().unwrap();
+    assert_eq!(
+        store.load_facts(&person.id).unwrap()[0].date.as_deref(),
+        Some("12 MAR 1875")
+    );
+    store.redo().unwrap();
+    store.delete_fact(&fact.id).unwrap();
+    assert!(store.load_facts(&person.id).unwrap().is_empty());
+    store.undo().unwrap();
+    assert_eq!(store.load_facts(&person.id).unwrap()[0].citations.len(), 2);
 }

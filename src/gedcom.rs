@@ -670,6 +670,7 @@ mod tests {
             favorite: false,
             notes: None,
             research_items: Vec::new(),
+            fact_texts: Vec::new(),
         }
     }
 

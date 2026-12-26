@@ -37,7 +37,9 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
     ")?;
     let result = (|| {
         let trigger_version: i64 = connection.query_row(
-            "SELECT trigger_version FROM _undo_meta WHERE id=1", [], |row| row.get(0),
+            "SELECT trigger_version FROM _undo_meta WHERE id=1",
+            [],
+            |row| row.get(0),
         )?;
         for (table, column, kind) in [
             ("_undo_action", "created_at", "TEXT"),
@@ -65,13 +67,32 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
             ),
             ("parent_child", "parent_id,child_id", "parent_id,child_id"),
             ("alias", "person_id,value", "person_id,value"),
-            ("source", "id,title,detail", "id"),
+            (
+                "source",
+                "id,title,detail,source_type,creator,publication,repository,source_date,transcription,research_notes",
+                "id",
+            ),
             (
                 "event",
                 "id,kind,person_id,partner_id,date,place,source_id",
                 "id",
             ),
             ("research_item", "id,person_id,text,done", "id"),
+            (
+                "fact",
+                "id,person_id,kind,value,date,place,note,status,date_qualifier",
+                "id",
+            ),
+            (
+                "fact_source",
+                "fact_id,source_id,detail",
+                "fact_id,source_id",
+            ),
+            (
+                "fact_place",
+                "fact_id,locality,region,country,latitude,longitude",
+                "fact_id",
+            ),
         ] {
             let value = |row: &str, column: &str| {
                 format!(
@@ -115,7 +136,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 ("DELETE", insert("OLD"), delete("OLD")),
                 ("UPDATE", update("OLD", "NEW"), update("NEW", "OLD")),
             ] {
-                if trigger_version < 2 {
+                if trigger_version < 7 {
                     connection.execute_batch(&format!(
                         "DROP TRIGGER IF EXISTS _undo_{table}_{operation};"
                     ))?;
@@ -131,7 +152,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 ))?;
             }
         }
-        connection.execute("UPDATE _undo_meta SET trigger_version=2 WHERE id=1", [])?;
+        connection.execute("UPDATE _undo_meta SET trigger_version=7 WHERE id=1", [])?;
         connection.execute_batch("COMMIT;")
     })();
     if result.is_err() {
@@ -191,7 +212,17 @@ fn change_description(table: &str, operation: &str) -> String {
         "source" => {
             let mut text = format!("'{verb} source: ' || {row}.title");
             if operation == "UPDATE" {
-                text.push_str(&differences(&[("title", "Title"), ("detail", "Details")]));
+                text.push_str(&differences(&[
+                    ("title", "Title"),
+                    ("detail", "Details"),
+                    ("source_type", "Type"),
+                    ("creator", "Creator"),
+                    ("publication", "Publication"),
+                    ("repository", "Repository"),
+                    ("source_date", "Date"),
+                    ("transcription", "Transcription"),
+                    ("research_notes", "Research notes"),
+                ]));
             }
             text
         }
@@ -213,9 +244,48 @@ fn change_description(table: &str, operation: &str) -> String {
             text
         }
         "research_item" => {
-            let mut text = format!("'{verb} research item: ' || {row}.text || ' for ' || {}", person("person_id"));
+            let mut text = format!(
+                "'{verb} research item: ' || {row}.text || ' for ' || {}",
+                person("person_id")
+            );
             if operation == "UPDATE" {
                 text.push_str(&differences(&[("text", "Question"), ("done", "Completed")]));
+            }
+            text
+        }
+        "fact" => {
+            let mut text = format!(
+                "'{verb} fact: ' || {row}.kind || ' for ' || {}",
+                person("person_id")
+            );
+            if operation == "UPDATE" {
+                text.push_str(&differences(&[
+                    ("kind", "Type"),
+                    ("value", "Value"),
+                    ("date", "Date"),
+                    ("place", "Place"),
+                    ("note", "Note"),
+                    ("status", "Conclusion status"),
+                    ("date_qualifier", "Date qualifier"),
+                ]));
+            }
+            text
+        }
+        "fact_source" => format!(
+            "'{verb} fact citation: ' || COALESCE((SELECT title FROM source WHERE id={row}.source_id), 'S' || {row}.source_id) || ' on ' || COALESCE((SELECT kind FROM fact WHERE id={row}.fact_id), 'fact')"
+        ),
+        "fact_place" => {
+            let mut text = format!(
+                "'{verb} structured place for ' || COALESCE((SELECT p.name FROM person p JOIN fact f ON f.person_id=p.id WHERE f.id={row}.fact_id), 'fact')"
+            );
+            if operation == "UPDATE" {
+                text.push_str(&differences(&[
+                    ("locality", "Locality"),
+                    ("region", "Region"),
+                    ("country", "Country"),
+                    ("latitude", "Latitude"),
+                    ("longitude", "Longitude"),
+                ]));
             }
             text
         }

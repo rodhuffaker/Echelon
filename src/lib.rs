@@ -18,6 +18,7 @@ pub struct Person {
     pub favorite: bool,
     pub notes: Option<String>,
     pub research_items: Vec<String>,
+    pub fact_texts: Vec<String>,
 }
 
 /// A citation. `detail` holds free-text specifics (page, URL, repository).
@@ -26,6 +27,13 @@ pub struct Source {
     pub id: String,
     pub title: String,
     pub detail: Option<String>,
+    pub source_type: Option<String>,
+    pub creator: Option<String>,
+    pub publication: Option<String>,
+    pub repository: Option<String>,
+    pub source_date: Option<String>,
+    pub transcription: Option<String>,
+    pub research_notes: Option<String>,
 }
 
 /// A dated/placed life event attached to one person, optionally to a second
@@ -47,6 +55,38 @@ pub struct ResearchItem {
     pub person: String,
     pub text: String,
     pub done: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fact {
+    pub id: String,
+    pub person: String,
+    pub kind: String,
+    pub value: Option<String>,
+    pub date: Option<String>,
+    pub date_qualifier: String,
+    pub place: Option<String>,
+    pub structured_place: Option<StructuredPlace>,
+    pub note: Option<String>,
+    pub status: String,
+    pub citations: Vec<FactCitation>,
+}
+
+/// Optional hierarchy and coordinates for the place attached to one fact.
+/// `Fact::place` remains the original wording transcribed from the source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StructuredPlace {
+    pub locality: Option<String>,
+    pub region: Option<String>,
+    pub country: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FactCitation {
+    pub source: String,
+    pub detail: Option<String>,
 }
 
 #[derive(Debug)]
@@ -153,7 +193,16 @@ pub fn search_with_family<'a>(
             let death_place = person.death_place.as_deref().map(normalize);
             let sex = person.sex.as_deref().map(normalize);
             let notes = person.notes.as_deref().map(normalize);
-            let research_items: Vec<String> = person.research_items.iter().map(|item| normalize(item)).collect();
+            let research_items: Vec<String> = person
+                .research_items
+                .iter()
+                .map(|item| normalize(item))
+                .collect();
+            let fact_texts: Vec<String> = person
+                .fact_texts
+                .iter()
+                .map(|fact| normalize(fact))
+                .collect();
             for (label, value, weight) in [
                 ("birth place", &birth_place, 40),
                 ("birth date", &birth_date, 38),
@@ -168,6 +217,9 @@ pub fn search_with_family<'a>(
             }
             for item in &research_items {
                 fields.push(("research item", item.as_str(), 16));
+            }
+            for fact in &fact_texts {
+                fields.push(("fact", fact.as_str(), 24));
             }
             if let Some(relatives) = family.get(person.id.as_str()) {
                 for (role, name, weight) in relatives {

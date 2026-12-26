@@ -400,14 +400,31 @@ fn undo_person_deletion_restores_research_checklist_items() {
         .add_research_item(&person.id, "Locate a birth record")
         .unwrap();
     store.set_research_item_done(&item.id, true).unwrap();
+    let source = store.add_source("County register", None).unwrap();
+    let fact = store
+        .add_fact(
+            &person.id,
+            "Birth",
+            None,
+            Some("1880"),
+            None,
+            None,
+            Some(&source.id),
+            Some("page 3"),
+        )
+        .unwrap();
 
     store.delete_person(&person.id).unwrap();
     assert!(store.load_research_items(&person.id).unwrap().is_empty());
+    assert!(store.load_facts(&person.id).unwrap().is_empty());
     store.undo().unwrap();
     let restored = store.load_research_items(&person.id).unwrap();
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].text, "Locate a birth record");
     assert!(restored[0].done);
+    let restored_facts = store.load_facts(&person.id).unwrap();
+    assert_eq!(restored_facts[0].id, fact.id);
+    assert_eq!(restored_facts[0].citations[0].source, source.id);
 }
 
 #[test]

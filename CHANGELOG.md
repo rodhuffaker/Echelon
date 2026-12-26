@@ -3,6 +3,19 @@
 ## Unreleased
 
 ### Added
+- A Facts profile tab for separate claims with raw date/place text, notes, and
+  multiple source citations. Fact records are searchable and undoable; schema
+  v10 adds fact and citation tables.
+- Structured source metadata for source type, creator, publication, repository,
+  source date, locator, transcription, and research notes. Schema v11 adds these
+  fields while preserving existing source titles and details.
+- Fact conclusion statuses (Working, Supported, Disputed, Rejected) are stored
+  separately from the claim text and citations; schema v12 adds the status field.
+- Fact dates retain their raw text and now have a separate qualifier: Exact,
+  About, Before, After, Between, or Year only. Schema v13 adds the qualifier.
+- Facts can carry optional structured locality, region, country, latitude, and
+  longitude alongside the original place wording. Coordinates are range checked;
+  schema v14 adds the structured place table.
 - Favorite toggle beside a person's profile name.
 - Ctrl/Cmd+K focuses People search from anywhere in the app.
 - Enter opens the first filtered person from the focused People search field.

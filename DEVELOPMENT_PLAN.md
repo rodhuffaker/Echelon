@@ -15,10 +15,11 @@ genealogy workflows over adding dashboard panels without a complete data path.
 ## Where the project is now
 
 Echelon has people and alternate names, parent-child and spouse links, vital
-details, life events, sources, one source citation per event, per-person notes
-and research checklists, search, ancestor/descendant tree view, GEDCOM
+details, life events, sources, one source citation per event, searchable facts
+with multiple citations, per-person notes and research checklists, search,
+ancestor/descendant tree view, GEDCOM
 import/export, undo/redo, backups, themes, and SVG tree export. The latest
-stabilization run passed 96 tests with 1 ignored.
+test run passed 98 tests with 1 ignored.
 
 The main limitations are structural: facts and citations are still relatively
 simple, dates and places are mostly free text, GEDCOM support is a focused
@@ -83,22 +84,29 @@ data loss; import, undo, and restore failure paths leave a usable database.
 **Goal:** represent family history as sourced, uncertain claims rather than a
 small set of fields and one-source events.
 
-- [ ] Introduce a fact model for vital, relationship, residence, occupation,
+- [x] Introduce a fact model for vital, relationship, residence, occupation,
       education, migration, military, and other life claims.
-- [ ] Allow multiple citations per fact and multiple facts per source.
-- [ ] Record source type, author/creator, publication or repository details,
+- [x] Allow multiple citations per fact and multiple facts per source.
+- [x] Add profile workflows to create, edit, remove, and cite facts; show
+      multiple claims side by side so conflicting claims remain visible.
+- [x] Stop GEDCOM export when facts exist until fact and citation round-tripping
+      is implemented, so exports cannot silently omit the new records.
+- [x] Record source type, author/creator, publication or repository details,
       date, locator, transcription, and research notes.
-- [ ] Add source-quality and conclusion status values such as original,
-      derivative, authored, and uncertain; retain user-entered descriptions.
-- [ ] Represent date precision and qualifiers (exact, about, before, after,
-      between, and year-only) while preserving the raw date string.
-- [ ] Add structured places with hierarchy and coordinates while preserving
+- [ ] Add source-quality values such as original, derivative, authored, and
+      uncertain; retain user-entered descriptions.
+- [x] Add conclusion statuses for working, supported, disputed, and rejected
+      claims while retaining the claim and its citations.
+- [x] Represent date qualifiers (exact, about, before, after, between, and
+      year-only) while preserving the raw date string.
+- [x] Add structured places with hierarchy and coordinates while preserving
       the original place text.
 - [ ] Show conflicting facts and their citations together on a profile.
 
 **Exit criteria:** a user can record two conflicting birth claims, cite each
 from different sources, and see both claims and their evidence without data
-being overwritten.
+being overwritten. The current profile workflow meets this criterion; GEDCOM
+fact and enriched-source round-tripping remain scheduled for Milestone 5.
 
 ### Milestone 3 — Relationships and family structure
 
@@ -196,9 +204,16 @@ research and cite facts, produce a report, and upgrade without losing data.
 ## Immediate next work
 
 Milestone 1's automated checks and formatting baseline are complete. The manual
-smoke checklist is ready for a desktop release pass. Next, begin Milestone 2
-with a small, end-to-end fact-and-citation slice (for example, a sourced birth
-fact) before migrating every existing event at once.
+smoke checklist is ready for a desktop release pass. Milestone 2 has started
+with a general fact record and multiple citations per fact. The current slice
+adds searchable claims and a Facts profile workflow without changing the
+existing vital-details fields. Storage, source-deletion cleanup, undo/redo,
+search, and adding a sourced claim through the profile have regression
+coverage. Source metadata, fact conclusion status, date qualifiers, and
+structured place details are now editable. Next, add date precision semantics
+and show structured place relationships more broadly. GEDCOM fact and enriched
+source round-tripping is tracked under Milestone 5; export currently stops
+when facts or enriched source metadata are present.
 
 ## Scope boundary
 

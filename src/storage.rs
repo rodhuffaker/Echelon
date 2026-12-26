@@ -1,5 +1,5 @@
-use crate::{Event, Person, ResearchItem, Source};
-use rusqlite::{Connection, params};
+use crate::{Event, Fact, FactCitation, Person, ResearchItem, Source, StructuredPlace};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,7 +32,7 @@ impl Store {
         check.prepare("SELECT id, name, birth_place FROM person LIMIT 0")?;
         check.prepare("SELECT parent_id, child_id FROM parent_child LIMIT 0")?;
         let version: i64 = check.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 9 {
+        if version > 14 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
@@ -48,13 +48,13 @@ impl Store {
         }
         let connection = Connection::open(path)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 9 {
+        if version > 14 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
         }
         // Preserve the original file before any schema upgrade.
-        if version < 9 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
+        if version < 14 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
             crate::safety::create_backup(&connection, path)?;
         }
         connection.execute_batch(
@@ -150,16 +150,14 @@ impl Store {
                 |row| row.get(0),
             )?;
             connection
-                .execute_batch(
-                    if has_favorite {
-                        "PRAGMA user_version = 7;"
-                    } else {
-                        "BEGIN IMMEDIATE;
+                .execute_batch(if has_favorite {
+                    "PRAGMA user_version = 7;"
+                } else {
+                    "BEGIN IMMEDIATE;
                          ALTER TABLE person ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
                          PRAGMA user_version = 7;
                          COMMIT;"
-                    },
-                )
+                })
                 .or_else(|error| {
                     let _ = connection.execute_batch("ROLLBACK;");
                     Err(error)
@@ -171,21 +169,24 @@ impl Store {
                 [],
                 |row| row.get(0),
             )?;
-            connection.execute_batch(if has_notes {
-                "PRAGMA user_version = 8;"
-            } else {
-                "BEGIN IMMEDIATE;
+            connection
+                .execute_batch(if has_notes {
+                    "PRAGMA user_version = 8;"
+                } else {
+                    "BEGIN IMMEDIATE;
                  ALTER TABLE person ADD COLUMN notes TEXT;
                  PRAGMA user_version = 8;
                  COMMIT;"
-            }).or_else(|error| {
-                let _ = connection.execute_batch("ROLLBACK;");
-                Err(error)
-            })?;
+                })
+                .or_else(|error| {
+                    let _ = connection.execute_batch("ROLLBACK;");
+                    Err(error)
+                })?;
         }
         if version < 9 {
-            connection.execute_batch(
-                "BEGIN IMMEDIATE;
+            connection
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
                  CREATE TABLE IF NOT EXISTS research_item (
                     id INTEGER PRIMARY KEY,
                     person_id INTEGER NOT NULL REFERENCES person(id) ON DELETE CASCADE,
@@ -194,10 +195,105 @@ impl Store {
                  );
                  PRAGMA user_version = 9;
                  COMMIT;",
-            ).or_else(|error| {
-                let _ = connection.execute_batch("ROLLBACK;");
-                Err(error)
-            })?;
+                )
+                .or_else(|error| {
+                    let _ = connection.execute_batch("ROLLBACK;");
+                    Err(error)
+                })?;
+        }
+        if version < 10 {
+            connection
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                 CREATE TABLE IF NOT EXISTS fact (
+                    id INTEGER PRIMARY KEY,
+                    person_id INTEGER NOT NULL REFERENCES person(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL CHECK (length(trim(kind)) > 0),
+                    value TEXT,
+                    date TEXT,
+                    place TEXT,
+                    note TEXT
+                 );
+                 CREATE TABLE IF NOT EXISTS fact_source (
+                    fact_id INTEGER NOT NULL REFERENCES fact(id) ON DELETE CASCADE,
+                    source_id INTEGER NOT NULL REFERENCES source(id) ON DELETE CASCADE,
+                    detail TEXT,
+                    PRIMARY KEY (fact_id, source_id)
+                 );
+                 PRAGMA user_version = 10;
+                 COMMIT;",
+                )
+                .or_else(|error| {
+                    let _ = connection.execute_batch("ROLLBACK;");
+                    Err(error)
+                })?;
+        }
+        if version < 11 {
+            connection
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                 ALTER TABLE source ADD COLUMN source_type TEXT;
+                 ALTER TABLE source ADD COLUMN creator TEXT;
+                 ALTER TABLE source ADD COLUMN publication TEXT;
+                 ALTER TABLE source ADD COLUMN repository TEXT;
+                 ALTER TABLE source ADD COLUMN source_date TEXT;
+                 ALTER TABLE source ADD COLUMN transcription TEXT;
+                 ALTER TABLE source ADD COLUMN research_notes TEXT;
+                 PRAGMA user_version = 11;
+                 COMMIT;",
+                )
+                .or_else(|error| {
+                    let _ = connection.execute_batch("ROLLBACK;");
+                    Err(error)
+                })?;
+        }
+        if version < 12 {
+            connection
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                 ALTER TABLE fact ADD COLUMN status TEXT NOT NULL DEFAULT 'Working'
+                    CHECK (status IN ('Working','Supported','Disputed','Rejected'));
+                 PRAGMA user_version = 12;
+                 COMMIT;",
+                )
+                .or_else(|error| {
+                    let _ = connection.execute_batch("ROLLBACK;");
+                    Err(error)
+                })?;
+        }
+        if version < 13 {
+            connection
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                 ALTER TABLE fact ADD COLUMN date_qualifier TEXT NOT NULL DEFAULT 'Exact'
+                    CHECK (date_qualifier IN ('Exact','About','Before','After','Between','Year only'));
+                 PRAGMA user_version = 13;
+                 COMMIT;",
+                )
+                .or_else(|error| {
+                    let _ = connection.execute_batch("ROLLBACK;");
+                    Err(error)
+                })?;
+        }
+        if version < 14 {
+            connection
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                 CREATE TABLE fact_place (
+                    fact_id INTEGER PRIMARY KEY REFERENCES fact(id) ON DELETE CASCADE,
+                    locality TEXT,
+                    region TEXT,
+                    country TEXT,
+                    latitude REAL CHECK (latitude IS NULL OR latitude BETWEEN -90 AND 90),
+                    longitude REAL CHECK (longitude IS NULL OR longitude BETWEEN -180 AND 180)
+                 );
+                 PRAGMA user_version = 14;
+                 COMMIT;",
+                )
+                .or_else(|error| {
+                    let _ = connection.execute_batch("ROLLBACK;");
+                    Err(error)
+                })?;
         }
         crate::safety::initialize_history(&connection)?;
         let mut store = Self {
@@ -234,6 +330,7 @@ impl Store {
                 favorite: false,
                 notes: None,
                 research_items: Vec::new(),
+                fact_texts: Vec::new(),
             })
         })
     }
@@ -449,6 +546,7 @@ impl Store {
                 favorite: row.get::<_, i64>(7)? != 0,
                 notes: row.get(8)?,
                 research_items: Vec::new(),
+                fact_texts: Vec::new(),
             })
         })?;
         let mut people: Vec<Person> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -469,14 +567,41 @@ impl Store {
                 people[index].aliases.push(alias);
             }
         }
-        let mut research = self.connection.prepare(
-            "SELECT person_id, text FROM research_item ORDER BY person_id, id",
-        )?;
-        let rows = research.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+        let mut research = self
+            .connection
+            .prepare("SELECT person_id, text FROM research_item ORDER BY person_id, id")?;
+        let rows = research.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
         for row in rows {
             let (id, text) = row?;
             if let Some(&index) = by_id.get(&id) {
                 people[index].research_items.push(text);
+            }
+        }
+        let mut facts = self.connection.prepare(
+            "SELECT person_id, kind, value, date, place, note FROM fact ORDER BY person_id, id",
+        )?;
+        let rows = facts.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, kind, value, date, place, note) = row?;
+            if let Some(&index) = by_id.get(&id) {
+                people[index].fact_texts.push(
+                    [Some(kind), value, date, place, note]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
             }
         }
         Ok(people)
@@ -520,20 +645,28 @@ impl Store {
         let mut statement = self.connection.prepare(
             "SELECT id, person_id, text, done FROM research_item WHERE person_id=?1 ORDER BY done, id",
         )?;
-        statement.query_map([parse_id(person)?], |row| {
-            Ok(ResearchItem {
-                id: format!("R{}", row.get::<_, i64>(0)?),
-                person: format!("I{}", row.get::<_, i64>(1)?),
-                text: row.get(2)?,
-                done: row.get::<_, i64>(3)? != 0,
-            })
-        })?.collect()
+        statement
+            .query_map([parse_id(person)?], |row| {
+                Ok(ResearchItem {
+                    id: format!("R{}", row.get::<_, i64>(0)?),
+                    person: format!("I{}", row.get::<_, i64>(1)?),
+                    text: row.get(2)?,
+                    done: row.get::<_, i64>(3)? != 0,
+                })
+            })?
+            .collect()
     }
 
-    pub fn add_research_item(&mut self, person: &str, text: &str) -> rusqlite::Result<ResearchItem> {
+    pub fn add_research_item(
+        &mut self,
+        person: &str,
+        text: &str,
+    ) -> rusqlite::Result<ResearchItem> {
         let text = text.trim();
         if text.is_empty() {
-            return Err(rusqlite::Error::InvalidParameterName("Research item cannot be empty".into()));
+            return Err(rusqlite::Error::InvalidParameterName(
+                "Research item cannot be empty".into(),
+            ));
         }
         self.edit("Add research item", |store| {
             store.connection.execute(
@@ -550,27 +683,40 @@ impl Store {
     }
 
     pub fn set_research_item_done(&mut self, id: &str, done: bool) -> rusqlite::Result<()> {
-        self.edit(if done { "Complete research item" } else { "Reopen research item" }, |store| {
-            let changed = store.connection.execute(
-                "UPDATE research_item SET done=?1 WHERE id=?2",
-                params![done as i64, parse_prefixed(id, 'R')?],
-            )?;
-            if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
-            Ok(())
-        })
+        self.edit(
+            if done {
+                "Complete research item"
+            } else {
+                "Reopen research item"
+            },
+            |store| {
+                let changed = store.connection.execute(
+                    "UPDATE research_item SET done=?1 WHERE id=?2",
+                    params![done as i64, parse_prefixed(id, 'R')?],
+                )?;
+                if changed == 0 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
+                Ok(())
+            },
+        )
     }
 
     pub fn update_research_item(&mut self, id: &str, text: &str) -> rusqlite::Result<()> {
         let text = text.trim();
         if text.is_empty() {
-            return Err(rusqlite::Error::InvalidParameterName("Research item cannot be empty".into()));
+            return Err(rusqlite::Error::InvalidParameterName(
+                "Research item cannot be empty".into(),
+            ));
         }
         self.edit("Edit research item", |store| {
             let changed = store.connection.execute(
                 "UPDATE research_item SET text=?1 WHERE id=?2",
                 params![text, parse_prefixed(id, 'R')?],
             )?;
-            if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
             Ok(())
         })
     }
@@ -578,9 +724,397 @@ impl Store {
     pub fn delete_research_item(&mut self, id: &str) -> rusqlite::Result<()> {
         self.edit("Remove research item", |store| {
             let changed = store.connection.execute(
-                "DELETE FROM research_item WHERE id=?1", [parse_prefixed(id, 'R')?],
+                "DELETE FROM research_item WHERE id=?1",
+                [parse_prefixed(id, 'R')?],
             )?;
-            if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn load_facts(&self, person: &str) -> rusqlite::Result<Vec<Fact>> {
+        let person_id = parse_id(person)?;
+        let mut statement = self.connection.prepare(
+            "SELECT id, kind, value, date, place, note, status, date_qualifier FROM fact WHERE person_id=?1 ORDER BY id",
+        )?;
+        let rows = statement.query_map([person_id], |row| {
+            Ok(Fact {
+                id: format!("F{}", row.get::<_, i64>(0)?),
+                person: person.to_owned(),
+                kind: row.get(1)?,
+                value: row.get(2)?,
+                date: row.get(3)?,
+                place: row.get(4)?,
+                note: row.get(5)?,
+                status: row.get(6)?,
+                date_qualifier: row.get(7)?,
+                structured_place: None,
+                citations: Vec::new(),
+            })
+        })?;
+        let mut facts = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let indexes: std::collections::HashMap<String, usize> = facts
+            .iter()
+            .enumerate()
+            .map(|(index, fact)| (fact.id.clone(), index))
+            .collect();
+        let mut citations = self.connection.prepare(
+            "SELECT fs.fact_id, fs.source_id, fs.detail FROM fact_source fs JOIN fact f ON f.id=fs.fact_id WHERE f.person_id=?1 ORDER BY fs.fact_id, fs.source_id",
+        )?;
+        let rows = citations.query_map([person_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (fact_id, source_id, detail) = row?;
+            if let Some(&index) = indexes.get(&format!("F{fact_id}")) {
+                facts[index].citations.push(FactCitation {
+                    source: format!("S{source_id}"),
+                    detail,
+                });
+            }
+        }
+        let mut places = self.connection.prepare(
+            "SELECT fp.fact_id, fp.locality, fp.region, fp.country, fp.latitude, fp.longitude FROM fact_place fp JOIN fact f ON f.id=fp.fact_id WHERE f.person_id=?1 ORDER BY fp.fact_id",
+        )?;
+        let rows = places.query_map([person_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                StructuredPlace {
+                    locality: row.get(1)?,
+                    region: row.get(2)?,
+                    country: row.get(3)?,
+                    latitude: row.get(4)?,
+                    longitude: row.get(5)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (fact_id, place) = row?;
+            if let Some(&index) = indexes.get(&format!("F{fact_id}")) {
+                facts[index].structured_place = Some(place);
+            }
+        }
+        Ok(facts)
+    }
+
+    pub fn add_fact(
+        &mut self,
+        person: &str,
+        kind: &str,
+        value: Option<&str>,
+        date: Option<&str>,
+        place: Option<&str>,
+        note: Option<&str>,
+        source: Option<&str>,
+        citation_detail: Option<&str>,
+    ) -> rusqlite::Result<Fact> {
+        self.add_fact_with_details(
+            person,
+            kind,
+            value,
+            date,
+            "Exact",
+            place,
+            note,
+            "Working",
+            source,
+            citation_detail,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_fact_with_status(
+        &mut self,
+        person: &str,
+        kind: &str,
+        value: Option<&str>,
+        date: Option<&str>,
+        place: Option<&str>,
+        note: Option<&str>,
+        status: &str,
+        source: Option<&str>,
+        citation_detail: Option<&str>,
+    ) -> rusqlite::Result<Fact> {
+        self.add_fact_with_details(
+            person,
+            kind,
+            value,
+            date,
+            "Exact",
+            place,
+            note,
+            status,
+            source,
+            citation_detail,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_fact_with_details(
+        &mut self,
+        person: &str,
+        kind: &str,
+        value: Option<&str>,
+        date: Option<&str>,
+        date_qualifier: &str,
+        place: Option<&str>,
+        note: Option<&str>,
+        status: &str,
+        source: Option<&str>,
+        citation_detail: Option<&str>,
+    ) -> rusqlite::Result<Fact> {
+        self.add_fact_with_place_details(
+            person,
+            kind,
+            value,
+            date,
+            date_qualifier,
+            place,
+            None,
+            note,
+            status,
+            source,
+            citation_detail,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_fact_with_place_details(
+        &mut self,
+        person: &str,
+        kind: &str,
+        value: Option<&str>,
+        date: Option<&str>,
+        date_qualifier: &str,
+        place: Option<&str>,
+        structured_place: Option<&StructuredPlace>,
+        note: Option<&str>,
+        status: &str,
+        source: Option<&str>,
+        citation_detail: Option<&str>,
+    ) -> rusqlite::Result<Fact> {
+        let kind = kind.trim();
+        if kind.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "Fact type cannot be empty".into(),
+            ));
+        }
+        validate_fact_status(status)?;
+        validate_date_qualifier(date_qualifier)?;
+        validate_structured_place(structured_place)?;
+        self.edit("Add fact", |store| {
+            let person_id = parse_id(person)?;
+            let source_id = source
+                .map(|source| parse_prefixed(source, 'S'))
+                .transpose()?;
+            store.connection.execute(
+                "INSERT INTO fact(person_id,kind,value,date,place,note,status,date_qualifier) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    person_id,
+                    kind,
+                    clean_optional(value),
+                    clean_optional(date),
+                    clean_optional(place),
+                    clean_optional(note),
+                    status,
+                    date_qualifier
+                ],
+            )?;
+            let id = store.connection.last_insert_rowid();
+            save_fact_place(&store.connection, id, structured_place)?;
+            let mut citations = Vec::new();
+            if let Some(source_id) = source_id {
+                store.connection.execute(
+                    "INSERT INTO fact_source(fact_id,source_id,detail) VALUES (?1,?2,?3)",
+                    params![id, source_id, clean_optional(citation_detail)],
+                )?;
+                citations.push(FactCitation {
+                    source: format!("S{source_id}"),
+                    detail: clean_optional(citation_detail).map(str::to_owned),
+                });
+            }
+            Ok(Fact {
+                id: format!("F{id}"),
+                person: person.to_owned(),
+                kind: kind.to_owned(),
+                value: clean_optional(value).map(str::to_owned),
+                date: clean_optional(date).map(str::to_owned),
+                place: clean_optional(place).map(str::to_owned),
+                structured_place: structured_place.cloned(),
+                note: clean_optional(note).map(str::to_owned),
+                status: status.to_owned(),
+                date_qualifier: date_qualifier.to_owned(),
+                citations,
+            })
+        })
+    }
+
+    pub fn update_fact(
+        &mut self,
+        id: &str,
+        kind: &str,
+        value: Option<&str>,
+        date: Option<&str>,
+        place: Option<&str>,
+        note: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let status: String = self.connection.query_row(
+            "SELECT status FROM fact WHERE id=?1",
+            [parse_prefixed(id, 'F')?],
+            |row| row.get(0),
+        )?;
+        let date_qualifier: String = self.connection.query_row(
+            "SELECT date_qualifier FROM fact WHERE id=?1",
+            [parse_prefixed(id, 'F')?],
+            |row| row.get(0),
+        )?;
+        self.update_fact_with_details(id, kind, value, date, &date_qualifier, place, note, &status)
+    }
+
+    pub fn update_fact_with_status(
+        &mut self,
+        id: &str,
+        kind: &str,
+        value: Option<&str>,
+        date: Option<&str>,
+        place: Option<&str>,
+        note: Option<&str>,
+        status: &str,
+    ) -> rusqlite::Result<()> {
+        let date_qualifier: String = self.connection.query_row(
+            "SELECT date_qualifier FROM fact WHERE id=?1",
+            [parse_prefixed(id, 'F')?],
+            |row| row.get(0),
+        )?;
+        self.update_fact_with_details(id, kind, value, date, &date_qualifier, place, note, status)
+    }
+
+    pub fn update_fact_with_details(
+        &mut self,
+        id: &str,
+        kind: &str,
+        value: Option<&str>,
+        date: Option<&str>,
+        date_qualifier: &str,
+        place: Option<&str>,
+        note: Option<&str>,
+        status: &str,
+    ) -> rusqlite::Result<()> {
+        let fact_id = parse_prefixed(id, 'F')?;
+        let structured_place = self.connection.query_row(
+            "SELECT locality, region, country, latitude, longitude FROM fact_place WHERE fact_id=?1",
+            [fact_id],
+            |row| Ok(StructuredPlace {
+                locality: row.get(0)?,
+                region: row.get(1)?,
+                country: row.get(2)?,
+                latitude: row.get(3)?,
+                longitude: row.get(4)?,
+            }),
+        ).optional()?;
+        self.update_fact_with_place_details(
+            id,
+            kind,
+            value,
+            date,
+            date_qualifier,
+            place,
+            structured_place.as_ref(),
+            note,
+            status,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_fact_with_place_details(
+        &mut self,
+        id: &str,
+        kind: &str,
+        value: Option<&str>,
+        date: Option<&str>,
+        date_qualifier: &str,
+        place: Option<&str>,
+        structured_place: Option<&StructuredPlace>,
+        note: Option<&str>,
+        status: &str,
+    ) -> rusqlite::Result<()> {
+        let kind = kind.trim();
+        if kind.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "Fact type cannot be empty".into(),
+            ));
+        }
+        validate_fact_status(status)?;
+        validate_date_qualifier(date_qualifier)?;
+        validate_structured_place(structured_place)?;
+        self.edit("Edit fact", |store| {
+            let changed = store.connection.execute(
+                "UPDATE fact SET kind=?1,value=?2,date=?3,date_qualifier=?4,place=?5,note=?6,status=?7 WHERE id=?8",
+                params![
+                    kind,
+                    clean_optional(value),
+                    clean_optional(date),
+                    date_qualifier,
+                    clean_optional(place),
+                    clean_optional(note),
+                    status,
+                    parse_prefixed(id, 'F')?
+                ],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            save_fact_place(&store.connection, parse_prefixed(id, 'F')?, structured_place)?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_fact(&mut self, id: &str) -> rusqlite::Result<()> {
+        self.edit("Delete fact", |store| {
+            let changed = store
+                .connection
+                .execute("DELETE FROM fact WHERE id=?1", [parse_prefixed(id, 'F')?])?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn add_fact_citation(
+        &mut self,
+        fact: &str,
+        source: &str,
+        detail: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        self.edit("Cite fact", |store| {
+            store.connection.execute(
+                "INSERT INTO fact_source(fact_id,source_id,detail) VALUES (?1,?2,?3)",
+                params![
+                    parse_prefixed(fact, 'F')?,
+                    parse_prefixed(source, 'S')?,
+                    clean_optional(detail)
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_fact_citation(&mut self, fact: &str, source: &str) -> rusqlite::Result<()> {
+        self.edit("Remove fact citation", |store| {
+            let removed = store.connection.execute(
+                "DELETE FROM fact_source WHERE fact_id=?1 AND source_id=?2",
+                params![parse_prefixed(fact, 'F')?, parse_prefixed(source, 'S')?],
+            )?;
+            if removed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
             Ok(())
         })
     }
@@ -693,6 +1227,22 @@ impl Store {
     }
 
     pub fn add_source(&mut self, title: &str, detail: Option<&str>) -> rusqlite::Result<Source> {
+        self.add_source_with_metadata(title, detail, None, None, None, None, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_source_with_metadata(
+        &mut self,
+        title: &str,
+        detail: Option<&str>,
+        source_type: Option<&str>,
+        creator: Option<&str>,
+        publication: Option<&str>,
+        repository: Option<&str>,
+        source_date: Option<&str>,
+        transcription: Option<&str>,
+        research_notes: Option<&str>,
+    ) -> rusqlite::Result<Source> {
         self.edit("Add source", |store| {
             let title = title.trim();
             if title.is_empty() {
@@ -701,13 +1251,20 @@ impl Store {
                 ));
             }
             store.connection.execute(
-                "INSERT INTO source(title, detail) VALUES (?1, ?2)",
-                params![title, clean_optional(detail)],
+                "INSERT INTO source(title, detail, source_type, creator, publication, repository, source_date, transcription, research_notes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![title, clean_optional(detail), clean_optional(source_type), clean_optional(creator), clean_optional(publication), clean_optional(repository), clean_optional(source_date), clean_optional(transcription), clean_optional(research_notes)],
             )?;
             Ok(Source {
                 id: format!("S{}", store.connection.last_insert_rowid()),
                 title: title.to_owned(),
                 detail: clean_optional(detail).map(str::to_owned),
+                source_type: clean_optional(source_type).map(str::to_owned),
+                creator: clean_optional(creator).map(str::to_owned),
+                publication: clean_optional(publication).map(str::to_owned),
+                repository: clean_optional(repository).map(str::to_owned),
+                source_date: clean_optional(source_date).map(str::to_owned),
+                transcription: clean_optional(transcription).map(str::to_owned),
+                research_notes: clean_optional(research_notes).map(str::to_owned),
             })
         })
     }
@@ -718,6 +1275,39 @@ impl Store {
         title: &str,
         detail: Option<&str>,
     ) -> rusqlite::Result<Source> {
+        let existing = self
+            .load_sources()?
+            .into_iter()
+            .find(|source| source.id == id)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        self.update_source_with_metadata(
+            id,
+            title,
+            detail,
+            existing.source_type.as_deref(),
+            existing.creator.as_deref(),
+            existing.publication.as_deref(),
+            existing.repository.as_deref(),
+            existing.source_date.as_deref(),
+            existing.transcription.as_deref(),
+            existing.research_notes.as_deref(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_source_with_metadata(
+        &mut self,
+        id: &str,
+        title: &str,
+        detail: Option<&str>,
+        source_type: Option<&str>,
+        creator: Option<&str>,
+        publication: Option<&str>,
+        repository: Option<&str>,
+        source_date: Option<&str>,
+        transcription: Option<&str>,
+        research_notes: Option<&str>,
+    ) -> rusqlite::Result<Source> {
         self.edit("Edit source", |store| {
             let db_id = parse_prefixed(id, 'S')?;
             let title = title.trim();
@@ -727,8 +1317,8 @@ impl Store {
                 ));
             }
             let updated = store.connection.execute(
-                "UPDATE source SET title = ?1, detail = ?2 WHERE id = ?3",
-                params![title, clean_optional(detail), db_id],
+                "UPDATE source SET title=?1, detail=?2, source_type=?3, creator=?4, publication=?5, repository=?6, source_date=?7, transcription=?8, research_notes=?9 WHERE id=?10",
+                params![title, clean_optional(detail), clean_optional(source_type), clean_optional(creator), clean_optional(publication), clean_optional(repository), clean_optional(source_date), clean_optional(transcription), clean_optional(research_notes), db_id],
             )?;
             if updated != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -737,6 +1327,13 @@ impl Store {
                 id: id.to_owned(),
                 title: title.to_owned(),
                 detail: clean_optional(detail).map(str::to_owned),
+                source_type: clean_optional(source_type).map(str::to_owned),
+                creator: clean_optional(creator).map(str::to_owned),
+                publication: clean_optional(publication).map(str::to_owned),
+                repository: clean_optional(repository).map(str::to_owned),
+                source_date: clean_optional(source_date).map(str::to_owned),
+                transcription: clean_optional(transcription).map(str::to_owned),
+                research_notes: clean_optional(research_notes).map(str::to_owned),
             })
         })
     }
@@ -762,12 +1359,19 @@ impl Store {
     pub fn load_sources(&self) -> rusqlite::Result<Vec<Source>> {
         let mut stmt = self
             .connection
-            .prepare("SELECT id, title, detail FROM source ORDER BY id")?;
+            .prepare("SELECT id, title, detail, source_type, creator, publication, repository, source_date, transcription, research_notes FROM source ORDER BY id")?;
         stmt.query_map([], |row| {
             Ok(Source {
                 id: format!("S{}", row.get::<_, i64>(0)?),
                 title: row.get(1)?,
                 detail: row.get(2)?,
+                source_type: row.get(3)?,
+                creator: row.get(4)?,
+                publication: row.get(5)?,
+                repository: row.get(6)?,
+                source_date: row.get(7)?,
+                transcription: row.get(8)?,
+                research_notes: row.get(9)?,
             })
         })?
         .collect()
@@ -893,6 +1497,75 @@ impl Store {
 
 fn clean_optional(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn validate_fact_status(status: &str) -> rusqlite::Result<()> {
+    if matches!(status, "Working" | "Supported" | "Disputed" | "Rejected") {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::InvalidParameterName(
+            "Fact conclusion status must be Working, Supported, Disputed, or Rejected".into(),
+        ))
+    }
+}
+
+fn validate_date_qualifier(qualifier: &str) -> rusqlite::Result<()> {
+    if matches!(
+        qualifier,
+        "Exact" | "About" | "Before" | "After" | "Between" | "Year only"
+    ) {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::InvalidParameterName(
+            "Date qualifier must be Exact, About, Before, After, Between, or Year only".into(),
+        ))
+    }
+}
+
+fn validate_structured_place(place: Option<&StructuredPlace>) -> rusqlite::Result<()> {
+    let Some(place) = place else {
+        return Ok(());
+    };
+    if place
+        .latitude
+        .is_some_and(|value| !value.is_finite() || !(-90.0..=90.0).contains(&value))
+        || place
+            .longitude
+            .is_some_and(|value| !value.is_finite() || !(-180.0..=180.0).contains(&value))
+    {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "Latitude must be between -90 and 90 and longitude between -180 and 180".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn save_fact_place(
+    connection: &Connection,
+    fact_id: i64,
+    place: Option<&StructuredPlace>,
+) -> rusqlite::Result<()> {
+    let Some(place) = place else {
+        connection.execute("DELETE FROM fact_place WHERE fact_id=?1", [fact_id])?;
+        return Ok(());
+    };
+    let locality = clean_optional(place.locality.as_deref());
+    let region = clean_optional(place.region.as_deref());
+    let country = clean_optional(place.country.as_deref());
+    if locality.is_none()
+        && region.is_none()
+        && country.is_none()
+        && place.latitude.is_none()
+        && place.longitude.is_none()
+    {
+        connection.execute("DELETE FROM fact_place WHERE fact_id=?1", [fact_id])?;
+        return Ok(());
+    }
+    connection.execute(
+        "INSERT INTO fact_place(fact_id,locality,region,country,latitude,longitude) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(fact_id) DO UPDATE SET locality=excluded.locality, region=excluded.region, country=excluded.country, latitude=excluded.latitude, longitude=excluded.longitude",
+        params![fact_id, locality, region, country, place.latitude, place.longitude],
+    )?;
+    Ok(())
 }
 
 fn parse_id(id: &str) -> rusqlite::Result<i64> {
