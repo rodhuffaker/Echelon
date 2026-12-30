@@ -14,6 +14,12 @@
   warning at all. They now round-trip through a level-1 NOTE tag.
 
 ### Added
+- A Places view groups birth/death, event, and fact places without changing
+  their recorded text. Facts with structured coordinates and records with
+  matching place text appear on a local coordinate map.
+- Profile timelines now include recorded facts alongside life events, mark
+  approximate/bounded dates, and filter by person, immediate family, place,
+  and source.
 - Tree view now switches between ancestor, descendant, hourglass, fan, and
   family group charts. Shared ancestors appear once, non-biological parent
   links are labeled, and SVG export follows the selected chart mode.

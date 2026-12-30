@@ -17,6 +17,9 @@ struct EchelonApp {
     event_source_query: String,
     event_partner: Option<String>,
     event_partner_query: PersonPickerState,
+    timeline_family_scope: bool,
+    timeline_place_filter: String,
+    timeline_source_filter: Option<String>,
     editing_event: Option<String>,
     pending_delete_event: Option<String>,
     editing_source: Option<String>,
@@ -183,6 +186,17 @@ struct EchelonApp {
     )>,
     tree_mode: TreeDisplayMode,
     tree_labels: std::collections::HashMap<String, (String, String)>,
+    places_cache: Option<Vec<PlaceEntry>>,
+    place_query: String,
+}
+
+#[derive(Clone)]
+struct PlaceEntry {
+    place: String,
+    person_id: String,
+    description: String,
+    date: Option<String>,
+    coordinates: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -340,6 +354,7 @@ enum MainView {
     ResearchQueue,
     Duplicates,
     DatabaseHealth,
+    Places,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,6 +431,9 @@ impl EchelonApp {
             event_source_query: String::new(),
             event_partner: None,
             event_partner_query: PersonPickerState::default(),
+            timeline_family_scope: false,
+            timeline_place_filter: String::new(),
+            timeline_source_filter: None,
             editing_event: None,
             pending_delete_event: None,
             editing_source: None,
@@ -586,6 +604,8 @@ impl EchelonApp {
             tree_cache: None,
             tree_mode: TreeDisplayMode::default(),
             tree_labels: std::collections::HashMap::new(),
+            places_cache: None,
+            place_query: String::new(),
         }
     }
 
@@ -606,6 +626,7 @@ impl EchelonApp {
         self.search_cache = None;
         self.tree_cache = None;
         self.tree_labels.clear();
+        self.places_cache = None;
     }
 
     // Shared by every place the user navigates to a (possibly different) person:
@@ -1294,6 +1315,251 @@ impl EchelonApp {
                 });
         } else if ui.button("Back up and repair references…").clicked() {
             self.pending_database_repair = true;
+        }
+    }
+
+    fn load_place_entries(&self) -> Vec<PlaceEntry> {
+        let Some(store) = self.store.as_ref() else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        let mut coordinate_by_place = std::collections::HashMap::new();
+        for person in &self.people {
+            for (label, date, place) in [
+                (
+                    "Birth",
+                    person.birth_date.as_ref(),
+                    person.birth_place.as_ref(),
+                ),
+                (
+                    "Death",
+                    person.death_date.as_ref(),
+                    person.death_place.as_ref(),
+                ),
+            ] {
+                if let Some(place) = place.as_deref().filter(|place| !place.trim().is_empty()) {
+                    entries.push(PlaceEntry {
+                        place: place.trim().to_owned(),
+                        person_id: person.id.clone(),
+                        description: label.to_owned(),
+                        date: date.cloned(),
+                        coordinates: None,
+                    });
+                }
+            }
+            for fact in store.load_facts(&person.id).unwrap_or_default() {
+                let coordinates = fact
+                    .structured_place
+                    .as_ref()
+                    .and_then(|place| Some((place.latitude?, place.longitude?)));
+                let structured_label = fact.structured_place.as_ref().map(|place| {
+                    [
+                        place.locality.as_deref(),
+                        place.region.as_deref(),
+                        place.country.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| !part.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+                });
+                let place = fact
+                    .place
+                    .as_deref()
+                    .filter(|place| !place.trim().is_empty())
+                    .map(str::trim)
+                    .or_else(|| {
+                        structured_label
+                            .as_deref()
+                            .filter(|label| !label.trim().is_empty())
+                    });
+                if let Some(place) = place {
+                    if let Some(coordinates) = coordinates {
+                        coordinate_by_place
+                            .entry(place.to_lowercase())
+                            .or_insert(coordinates);
+                    }
+                    entries.push(PlaceEntry {
+                        place: place.to_owned(),
+                        person_id: person.id.clone(),
+                        description: fact.kind,
+                        date: fact.date,
+                        coordinates,
+                    });
+                }
+            }
+        }
+        for event in store.load_events().unwrap_or_default() {
+            if let Some(place) = event
+                .place
+                .as_deref()
+                .filter(|place| !place.trim().is_empty())
+            {
+                entries.push(PlaceEntry {
+                    place: place.trim().to_owned(),
+                    person_id: event.person,
+                    description: event.kind,
+                    date: event.date,
+                    coordinates: coordinate_by_place
+                        .get(&place.trim().to_lowercase())
+                        .copied(),
+                });
+            }
+        }
+        for entry in &mut entries {
+            if entry.coordinates.is_none() {
+                entry.coordinates = coordinate_by_place
+                    .get(&entry.place.to_lowercase())
+                    .copied();
+            }
+        }
+        entries
+    }
+
+    fn draw_places_view(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        if self.places_cache.is_none() {
+            self.places_cache = Some(self.load_place_entries());
+        }
+        let entries = self.places_cache.as_ref().cloned().unwrap_or_default();
+        let query = self.place_query.trim().to_lowercase();
+        let mut groups: std::collections::BTreeMap<String, (String, Vec<PlaceEntry>)> =
+            std::collections::BTreeMap::new();
+        for entry in entries
+            .into_iter()
+            .filter(|entry| query.is_empty() || entry.place.to_lowercase().contains(&query))
+        {
+            groups
+                .entry(entry.place.to_lowercase())
+                .or_insert_with(|| (entry.place.clone(), Vec::new()))
+                .1
+                .push(entry);
+        }
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Places");
+            ui.label(
+                egui::RichText::new(
+                    "Browse places in vital records, events, and facts. Original place wording is preserved.",
+                )
+                .color(pal.muted),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.place_query)
+                    .hint_text("Filter recorded places")
+                    .desired_width(260.0),
+            );
+        });
+        let map_entries: Vec<_> = groups
+            .values()
+            .flat_map(|(_, entries)| entries.iter())
+            .filter_map(|entry| entry.coordinates.map(|coordinates| (entry, coordinates)))
+            .collect();
+        if map_entries.is_empty() {
+            ui.label(
+                egui::RichText::new(
+                    "No places with coordinates match. Structured coordinates on facts appear on this local map.",
+                )
+                .color(pal.muted),
+            );
+        } else {
+            let width = ui.available_width().max(260.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 280.0), egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, egui::CornerRadius::same(8), pal.card);
+            let min_lat = map_entries
+                .iter()
+                .map(|(_, (latitude, _))| *latitude)
+                .fold(f64::INFINITY, f64::min);
+            let max_lat = map_entries
+                .iter()
+                .map(|(_, (latitude, _))| *latitude)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let min_lon = map_entries
+                .iter()
+                .map(|(_, (_, longitude))| *longitude)
+                .fold(f64::INFINITY, f64::min);
+            let max_lon = map_entries
+                .iter()
+                .map(|(_, (_, longitude))| *longitude)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let lat_span = max_lat - min_lat;
+            let lon_span = max_lon - min_lon;
+            let mut navigate = None;
+            for (index, (entry, (latitude, longitude))) in map_entries.iter().enumerate() {
+                let lat_fraction = if lat_span.abs() < 0.000_001 {
+                    0.5
+                } else {
+                    (latitude - min_lat) / lat_span
+                };
+                let lon_fraction = if lon_span.abs() < 0.000_001 {
+                    0.5
+                } else {
+                    (longitude - min_lon) / lon_span
+                };
+                let point = egui::pos2(
+                    rect.left() + 26.0 + lon_fraction as f32 * (rect.width() - 52.0),
+                    rect.bottom() - 26.0 - lat_fraction as f32 * (rect.height() - 52.0),
+                );
+                let marker = egui::Rect::from_center_size(point, egui::vec2(18.0, 18.0));
+                let response = ui.interact(
+                    marker,
+                    ui.id()
+                        .with(("place_marker", index, &entry.person_id, &entry.place)),
+                    egui::Sense::click(),
+                );
+                painter.circle_filled(
+                    point,
+                    5.5,
+                    if response.hovered() {
+                        pal.accent
+                    } else {
+                        pal.accent_deep
+                    },
+                );
+                let clicked = response.clicked();
+                if response.hovered() {
+                    response.on_hover_text(format!("{} · {}", entry.place, entry.description));
+                }
+                if clicked {
+                    navigate = Some(entry.person_id.clone());
+                }
+            }
+            if let Some(id) = navigate {
+                self.select_person(id);
+                self.set_view(MainView::Profile);
+            }
+        }
+        let mut navigate = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (place, records) in groups.values() {
+                ui.collapsing(format!("{place} · {} record(s)", records.len()), |ui| {
+                    for record in records {
+                        let name = self
+                            .people
+                            .iter()
+                            .find(|person| person.id == record.person_id)
+                            .map(|person| person.name.as_str())
+                            .unwrap_or("Unknown person");
+                        let date = record
+                            .date
+                            .as_deref()
+                            .filter(|date| !date.trim().is_empty())
+                            .map(|date| format!(" · {date}"))
+                            .unwrap_or_default();
+                        if ui
+                            .link(format!("{} · {}{}", record.description, name, date))
+                            .clicked()
+                        {
+                            navigate = Some(record.person_id.clone());
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(id) = navigate {
+            self.select_person(id);
+            self.set_view(MainView::Profile);
         }
     }
 
@@ -3601,7 +3867,24 @@ impl EchelonApp {
     }
 
     fn draw_profile_timeline(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
-        let (mut profile_events, sources) = self
+        let mut timeline_people = std::collections::HashSet::from([person.id.clone()]);
+        if self.timeline_family_scope {
+            timeline_people.extend(self.cached_parents(&person.id));
+            timeline_people.extend(
+                self.links
+                    .iter()
+                    .filter(|(parent, _)| parent == &person.id)
+                    .map(|(_, child)| child.clone()),
+            );
+            for marriage in &self.marriages {
+                if marriage.person == person.id {
+                    timeline_people.extend(marriage.partner.iter().cloned());
+                } else if marriage.partner.as_deref() == Some(person.id.as_str()) {
+                    timeline_people.insert(marriage.person.clone());
+                }
+            }
+        }
+        let (mut profile_events, sources, mut profile_facts) = self
             .store
             .as_ref()
             .map(|store| {
@@ -3610,34 +3893,122 @@ impl EchelonApp {
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|event| {
-                        event.person == person.id
-                            || event.partner.as_deref() == Some(person.id.as_str())
+                        timeline_people.contains(&event.person)
+                            || event
+                                .partner
+                                .as_ref()
+                                .is_some_and(|id| timeline_people.contains(id))
                     })
                     .collect::<Vec<_>>();
-                (events, store.load_sources().unwrap_or_default())
+                let facts = timeline_people
+                    .iter()
+                    .flat_map(|id| store.load_facts(id).unwrap_or_default())
+                    .collect::<Vec<_>>();
+                (events, store.load_sources().unwrap_or_default(), facts)
             })
             .unwrap_or_default();
         profile_events.sort_by_key(timeline_date_key);
+        profile_facts.sort_by_key(|fact| timeline_text_date_key(fact.date.as_deref(), &fact.id));
+        let place_filter = self.timeline_place_filter.trim().to_lowercase();
+        profile_events.retain(|event| {
+            place_filter.is_empty()
+                || event
+                    .place
+                    .as_deref()
+                    .is_some_and(|place| place.to_lowercase().contains(&place_filter))
+        });
+        profile_facts.retain(|fact| {
+            place_filter.is_empty()
+                || fact
+                    .place
+                    .as_deref()
+                    .is_some_and(|place| place.to_lowercase().contains(&place_filter))
+        });
+        if let Some(source_id) = self.timeline_source_filter.as_deref() {
+            profile_events.retain(|event| event.source.as_deref() == Some(source_id));
+            profile_facts.retain(|fact| {
+                fact.citations
+                    .iter()
+                    .any(|citation| citation.source == source_id)
+            });
+        }
         let mut navigate = None;
         let mut add_event = false;
         let mut delete_event = None;
         let mut save_event = None;
         card_frame(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.heading("Life events");
+            ui.heading("Timeline");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Person");
+                egui::ComboBox::from_id_salt("timeline_person_filter")
+                    .selected_text(&person.name)
+                    .show_ui(ui, |ui| {
+                        for candidate in &self.people {
+                            if ui
+                                .selectable_label(candidate.id == person.id, &candidate.name)
+                                .clicked()
+                            {
+                                navigate = Some(candidate.id.clone());
+                            }
+                        }
+                    });
+                ui.checkbox(&mut self.timeline_family_scope, "Include immediate family");
+                ui.label("Place");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.timeline_place_filter)
+                        .hint_text("Filter place")
+                        .desired_width(150.0),
+                );
+                egui::ComboBox::from_id_salt("timeline_source_filter")
+                    .selected_text(
+                        self.timeline_source_filter
+                            .as_deref()
+                            .and_then(|id| sources.iter().find(|source| source.id == id))
+                            .map(|source| source.title.as_str())
+                            .unwrap_or("Any source"),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.timeline_source_filter,
+                            None,
+                            "Any source",
+                        );
+                        for source in &sources {
+                            ui.selectable_value(
+                                &mut self.timeline_source_filter,
+                                Some(source.id.clone()),
+                                &source.title,
+                            );
+                        }
+                    });
+            });
+            ui.label(egui::RichText::new(if self.timeline_family_scope {
+                "Showing this person and immediate family."
+            } else {
+                "Showing this person. Enable family to include parents, partners, and children."
+            }).small().color(pal.muted));
             ui.add_space(10.0);
-            for (label, date, place) in [
-                ("Birth", &person.birth_date, &person.birth_place),
-                ("Death", &person.death_date, &person.death_place),
-            ] {
-                ui.label(format!(
-                    "{label}: {}",
-                    [date.as_deref(), place.as_deref()]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                ));
+            if self.timeline_source_filter.is_none() {
+                for (label, date, place) in [
+                    ("Birth", &person.birth_date, &person.birth_place),
+                    ("Death", &person.death_date, &person.death_place),
+                ] {
+                    if place_filter.is_empty()
+                        || place
+                            .as_deref()
+                            .is_some_and(|place| place.to_lowercase().contains(&place_filter))
+                    {
+                        ui.label(format!(
+                            "{label}: {}",
+                            [date.as_deref(), place.as_deref()]
+                                .into_iter()
+                                .flatten()
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        ));
+                    }
+                }
             }
             for event in &profile_events {
                 let other = event
@@ -3653,6 +4024,17 @@ impl EchelonApp {
                         description.push_str(&format!(" · {place}"));
                     }
                     ui.label(description);
+                    if let Some(date) = event.date.as_deref()
+                        && let Some(qualifier) = date_uncertainty_label(date)
+                    {
+                        ui.small(egui::RichText::new(qualifier).color(pal.accent_deep));
+                    }
+                    if event.person != person.id
+                        && let Some(recorded_person) =
+                            self.people.iter().find(|candidate| candidate.id == event.person)
+                    {
+                        ui.small(format!("· {}", recorded_person.name));
+                    }
                     if let Some(other) = other {
                         if ui.link(format!("with {}", other.name)).clicked() {
                             navigate = Some(other.id.clone());
@@ -3723,6 +4105,54 @@ impl EchelonApp {
                 }
                 if let Some(source_id) = &event.source {
                     if let Some(source) = sources.iter().find(|source| &source.id == source_id)
+                    {
+                        ui.small(format!("  Source: {}", source.title));
+                    }
+                }
+            }
+            ui.separator();
+            ui.label(egui::RichText::new("Facts and claims").strong());
+            for fact in &profile_facts {
+                let recorded_person = self
+                    .people
+                    .iter()
+                    .find(|candidate| candidate.id == fact.person);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(&fact.kind).strong());
+                    if let Some(value) = &fact.value {
+                        ui.label(value);
+                    }
+                    if let Some(date) = &fact.date {
+                        ui.label(format!("· {date}"));
+                    }
+                    let qualifier = fact.date_qualifier.trim();
+                    if fact.date.is_some()
+                        && !qualifier.is_empty()
+                        && !qualifier.eq_ignore_ascii_case("exact")
+                    {
+                        let label = if qualifier.eq_ignore_ascii_case("about") {
+                            "Approximate"
+                        } else {
+                            qualifier
+                        };
+                        ui.label(
+                            egui::RichText::new(label)
+                                .small()
+                                .color(pal.accent_deep),
+                        );
+                    }
+                    if let Some(place) = &fact.place {
+                        ui.label(format!("· {place}"));
+                    }
+                    if let Some(recorded_person) = recorded_person
+                        && recorded_person.id != person.id
+                    {
+                        ui.label(format!("· {}", recorded_person.name));
+                    }
+                    ui.small(&fact.status);
+                });
+                for citation in &fact.citations {
+                    if let Some(source) = sources.iter().find(|source| source.id == citation.source)
                     {
                         ui.small(format!("  Source: {}", source.title));
                     }
@@ -6349,6 +6779,7 @@ impl EchelonApp {
                             MainView::ResearchQueue => "/ Family Tree / Research queue",
                             MainView::Duplicates => "/ Family Tree / Duplicate comparison",
                             MainView::DatabaseHealth => "/ Family Tree / Database validation",
+                            MainView::Places => "/ Family Tree / Places",
                         })
                         .color(pal.muted),
                     );
@@ -6621,6 +7052,7 @@ impl EchelonApp {
                         (MainView::ResearchQueue, "Research queue"),
                         (MainView::Duplicates, "Duplicate comparison"),
                         (MainView::DatabaseHealth, "Database validation"),
+                        (MainView::Places, "Places"),
                     ] {
                         if ui.selectable_label(self.view == view, label).clicked() {
                             self.set_view(view);
@@ -6640,6 +7072,8 @@ impl EchelonApp {
                     self.draw_duplicate_review(ui, pal);
                 } else if self.view == MainView::DatabaseHealth {
                     self.draw_database_health(ui, pal);
+                } else if self.view == MainView::Places {
+                    self.draw_places_view(ui, pal);
                 } else if self.view == MainView::Tree {
                     self.draw_tree_view(ui, pal);
                 } else {
@@ -7369,10 +7803,39 @@ fn fact_search_text(fact: &echelon::Fact) -> String {
     values.join(" ")
 }
 
+fn date_uncertainty_label(date: &str) -> Option<&'static str> {
+    let value = date.trim().to_ascii_uppercase();
+    if ["ABT", "ABOUT", "EST", "CALC"]
+        .iter()
+        .any(|prefix| value == *prefix || value.starts_with(&format!("{prefix} ")))
+    {
+        Some("Approximate")
+    } else if ["BEF", "BEFORE"]
+        .iter()
+        .any(|prefix| value == *prefix || value.starts_with(&format!("{prefix} ")))
+    {
+        Some("Before")
+    } else if ["AFT", "AFTER"]
+        .iter()
+        .any(|prefix| value == *prefix || value.starts_with(&format!("{prefix} ")))
+    {
+        Some("After")
+    } else if ["BET", "BETWEEN"]
+        .iter()
+        .any(|prefix| value == *prefix || value.starts_with(&format!("{prefix} ")))
+    {
+        Some("Range")
+    } else {
+        None
+    }
+}
+
 fn timeline_date_key(event: &echelon::Event) -> (i32, u8, u8, i64) {
-    let tokens: Vec<String> = event
-        .date
-        .as_deref()
+    timeline_text_date_key(event.date.as_deref(), &event.id)
+}
+
+fn timeline_text_date_key(date: Option<&str>, id: &str) -> (i32, u8, u8, i64) {
+    let tokens: Vec<String> = date
         .unwrap_or_default()
         .to_ascii_uppercase()
         .split(|character: char| !character.is_ascii_alphanumeric())
@@ -7390,7 +7853,7 @@ fn timeline_date_key(event: &echelon::Event) -> (i32, u8, u8, i64) {
             i32::MAX,
             0,
             0,
-            event.id.trim_start_matches('E').parse().unwrap_or(i64::MAX),
+            id.trim_start_matches('E').parse().unwrap_or(i64::MAX),
         );
     };
     let year = tokens[year_index].parse().unwrap_or(i32::MAX);
@@ -7451,7 +7914,7 @@ fn timeline_date_key(event: &echelon::Event) -> (i32, u8, u8, i64) {
         year,
         month,
         day,
-        event.id.trim_start_matches('E').parse().unwrap_or(i64::MAX),
+        id.trim_start_matches('E').parse().unwrap_or(i64::MAX),
     )
 }
 

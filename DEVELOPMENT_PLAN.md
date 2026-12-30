@@ -197,10 +197,13 @@ restored.
 
 - [x] Expand tree views for ancestors, descendants, hourglass, fan, and family
       group charts with relationship labels and pedigree collapse handling.
-- [ ] Add a timeline that combines facts and events, distinguishes uncertainty,
+- [x] Add a timeline that combines facts and events, distinguishes uncertainty,
       and can filter by person, family, place, and source.
 - [ ] Add place browsing and maps for recorded events with geocoding that never
-      changes the original place text.
+      changes the original place text. The Places view now groups exact place
+      text from vital records, events, and facts; facts with structured
+      coordinates appear on an in-app coordinate map, and matching text joins
+      those points. Automatic event geocoding remains.
 - [ ] Add printable/exportable family group sheets, ancestor reports,
       descendant reports, and source lists.
 - [ ] Add print-ready PDF and image exports with page sizing, privacy options,
