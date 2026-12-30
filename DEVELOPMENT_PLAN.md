@@ -114,7 +114,7 @@ fact and enriched-source round-tripping remain scheduled for Milestone 5.
 
 **Goal:** support the family structures people actually research.
 
-- [ ] Add relationship types for biological, adoptive, step, foster, guardian,
+- [x] Add relationship types for biological, adoptive, step, foster, guardian,
       and other parent-child relationships.
 - [ ] Record relationship dates, places, notes, and citations.
 - [ ] Support partnerships beyond a single spouse label, including civil,
@@ -205,15 +205,18 @@ research and cite facts, produce a report, and upgrade without losing data.
 
 ## Immediate next work
 
-Milestone 1 and Milestone 2 are both complete. Facts profile claims are now
-grouped by kind, in order of each kind's first appearance, with a flagged
-heading when more than one claim of the same kind exists, so conflicting
-claims and their citations stay adjacent instead of listing in plain creation
-order. GEDCOM fact and enriched source round-tripping remains tracked under
-Milestone 5; export still stops when facts or enriched source metadata are
-present. Work now moves to Milestone 3 — relationship types and family
-structure (biological/adoptive/step/foster/guardian links, partnership types
-beyond a single spouse label, and relationship validation).
+Milestones 1 and 2 are complete. Milestone 3 has started: parent-child links
+now carry a relationship type (Biological, Adoptive, Step, Foster, Guardian,
+or Other; schema v16), editable from the Family tab, where it displays next
+to the link except when it is the default Biological. Existing links upgrade
+to Biological automatically. GEDCOM import/export does not yet read or write
+this field (GEDCOM's PEDI tag is the natural fit for it); until that
+round-trip is built under Milestone 5, export stops whenever a non-Biological
+relationship type is present, the same guard already used for facts and
+enriched source metadata. Remaining Milestone 3 items: relationship
+dates/places/notes/citations, partnership types beyond a single spouse label,
+display rules for half-siblings and multiple partnerships, and a relationship
+validation/review screen.
 
 ## Scope boundary
 

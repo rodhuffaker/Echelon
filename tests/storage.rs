@@ -139,6 +139,7 @@ fn old_database_migrates_without_losing_people_or_links() {
     assert_eq!(people[0].death_date, None);
     assert_eq!(people[0].death_place, None);
     assert_eq!(store.parents_of("I2").unwrap(), vec!["I1"]);
+    assert_eq!(store.relationship_type("I1", "I2").unwrap(), "Biological");
 }
 
 #[test]
@@ -290,6 +291,77 @@ fn rejects_cycle_across_multiple_generations() {
     store.add_parent(&b.id, &c.id).unwrap();
     assert!(store.add_parent(&c.id, &a.id).is_err());
     assert_eq!(store.parents_of(&a.id).unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn relationship_type_defaults_round_trips_and_rejects_values_outside_the_fixed_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("relationships.ech")).unwrap();
+    let parent = store.add_person("Parent", None).unwrap();
+    let child = store.add_person("Child", None).unwrap();
+    store.add_parent(&parent.id, &child.id).unwrap();
+    assert_eq!(
+        store.relationship_type(&parent.id, &child.id).unwrap(),
+        "Biological"
+    );
+
+    let other_parent = store.add_person("Step-parent", None).unwrap();
+    store
+        .add_parent_with_type(&other_parent.id, &child.id, "Step")
+        .unwrap();
+    assert_eq!(
+        store
+            .relationship_type(&other_parent.id, &child.id)
+            .unwrap(),
+        "Step"
+    );
+
+    let third_child = store.add_person("Third child", None).unwrap();
+    assert!(
+        store
+            .add_parent_with_type(&parent.id, &third_child.id, "Made up")
+            .is_err()
+    );
+    assert!(store.children_of(&parent.id).unwrap().contains(&child.id));
+    assert!(
+        !store
+            .children_of(&parent.id)
+            .unwrap()
+            .contains(&third_child.id)
+    );
+
+    store
+        .set_relationship_type(&parent.id, &child.id, "Adoptive")
+        .unwrap();
+    assert_eq!(
+        store.relationship_type(&parent.id, &child.id).unwrap(),
+        "Adoptive"
+    );
+
+    assert!(
+        store
+            .set_relationship_type(&parent.id, &child.id, "Made up")
+            .is_err()
+    );
+    // A rejected update must not have changed the stored value.
+    assert_eq!(
+        store.relationship_type(&parent.id, &child.id).unwrap(),
+        "Adoptive"
+    );
+
+    // The last successful change was setting the type to Adoptive; undoing it
+    // restores Biological without touching the unrelated earlier links.
+    store.undo().unwrap();
+    assert_eq!(
+        store.relationship_type(&parent.id, &child.id).unwrap(),
+        "Biological"
+    );
+    assert_eq!(
+        store
+            .relationship_type(&other_parent.id, &child.id)
+            .unwrap(),
+        "Step"
+    );
 }
 
 #[test]
@@ -690,7 +762,7 @@ fn stale_schema_version_with_new_columns_upgrades_without_losing_profile_data() 
     let version: i64 = raw
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 15);
+    assert_eq!(version, 16);
     store.undo().unwrap();
     assert!(store.load_research_items(&person.id).unwrap().is_empty());
 }
@@ -751,7 +823,7 @@ fn schema_v3_v7_and_v8_databases_upgrade_and_remain_reopenable() {
         let actual: i64 = raw
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(actual, 15);
+        assert_eq!(actual, 16);
     }
 }
 

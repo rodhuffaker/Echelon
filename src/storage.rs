@@ -53,7 +53,7 @@ impl Store {
         check.prepare("SELECT id, name, birth_place FROM person LIMIT 0")?;
         check.prepare("SELECT parent_id, child_id FROM parent_child LIMIT 0")?;
         let version: i64 = check.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 15 {
+        if version > 16 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
@@ -69,13 +69,13 @@ impl Store {
         }
         let connection = Connection::open(path)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 15 {
+        if version > 16 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
         }
         // Preserve the original file before any schema upgrade.
-        if version < 15 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
+        if version < 16 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
             crate::safety::create_backup(&connection, path)?;
         }
         connection.execute_batch(
@@ -353,6 +353,23 @@ impl Store {
                         CHECK (quality IS NULL OR quality IN ('Original','Derivative','Authored','Uncertain'));",
                 )?;
                 connection.execute_batch("PRAGMA user_version = 15; COMMIT;")
+            })()
+            .or_else(|error| {
+                let _ = connection.execute_batch("ROLLBACK;");
+                Err(error)
+            })?;
+        }
+        if version < 16 {
+            (|| -> rusqlite::Result<()> {
+                connection.execute_batch("BEGIN IMMEDIATE;")?;
+                ensure_column(
+                    &connection,
+                    "parent_child",
+                    "relationship_type",
+                    "ALTER TABLE parent_child ADD COLUMN relationship_type TEXT NOT NULL DEFAULT 'Biological'
+                        CHECK (relationship_type IN ('Biological','Adoptive','Step','Foster','Guardian','Other'));",
+                )?;
+                connection.execute_batch("PRAGMA user_version = 16; COMMIT;")
             })()
             .or_else(|error| {
                 let _ = connection.execute_batch("ROLLBACK;");
@@ -1183,6 +1200,17 @@ impl Store {
         })
     }
     pub fn add_parent(&mut self, parent: &str, child: &str) -> rusqlite::Result<()> {
+        self.add_parent_with_type(parent, child, "Biological")
+    }
+
+    /// `relationship_type` is one of Biological, Adoptive, Step, Foster,
+    /// Guardian, or Other; the column's CHECK constraint rejects anything else.
+    pub fn add_parent_with_type(
+        &mut self,
+        parent: &str,
+        child: &str,
+        relationship_type: &str,
+    ) -> rusqlite::Result<()> {
         self.edit("Link parent", |store| {
             let parent_id = parse_id(parent)?;
             let child_id = parse_id(child)?;
@@ -1206,9 +1234,37 @@ impl Store {
                 ));
             }
             store.connection.execute(
-                "INSERT INTO parent_child(parent_id, child_id) VALUES (?1, ?2)",
-                params![parent_id, child_id],
+                "INSERT INTO parent_child(parent_id, child_id, relationship_type) VALUES (?1, ?2, ?3)",
+                params![parent_id, child_id, relationship_type],
             )?;
+            Ok(())
+        })
+    }
+
+    /// The recorded relationship type (Biological, Adoptive, Step, Foster,
+    /// Guardian, or Other) for an existing parent/child link.
+    pub fn relationship_type(&self, parent: &str, child: &str) -> rusqlite::Result<String> {
+        self.connection.query_row(
+            "SELECT relationship_type FROM parent_child WHERE parent_id = ?1 AND child_id = ?2",
+            params![parse_id(parent)?, parse_id(child)?],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn set_relationship_type(
+        &mut self,
+        parent: &str,
+        child: &str,
+        relationship_type: &str,
+    ) -> rusqlite::Result<()> {
+        self.edit("Change relationship type", |store| {
+            let changed = store.connection.execute(
+                "UPDATE parent_child SET relationship_type = ?1 WHERE parent_id = ?2 AND child_id = ?3",
+                params![relationship_type, parse_id(parent)?, parse_id(child)?],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
             Ok(())
         })
     }

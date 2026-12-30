@@ -10,6 +10,15 @@
   `fact_place` table creation is likewise idempotent.
 
 ### Added
+- Parent/child links carry a relationship type (Biological, Adoptive, Step,
+  Foster, Guardian, or Other), editable from the Family tab's Parents and
+  Children lists; non-Biological types show beside the link. Existing links
+  upgrade to Biological automatically. Schema v16 adds the field; the undo
+  history now tracks changes to it. GEDCOM export stops while a
+  non-Biological relationship is present, the same guard already used for
+  facts and enriched source metadata, since the current export path has no
+  field to carry it (GEDCOM's PEDI tag is the natural fit, tracked under
+  Milestone 5).
 - Facts profile claims are grouped by kind, in order of each kind's first
   recorded appearance, with a flagged heading ("N conflicting claims on
   record") whenever more than one claim shares a kind, so conflicting claims

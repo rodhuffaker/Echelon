@@ -65,7 +65,11 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 "id,name,birth_place,birth_date,death_date,death_place,sex,favorite,notes",
                 "id",
             ),
-            ("parent_child", "parent_id,child_id", "parent_id,child_id"),
+            (
+                "parent_child",
+                "parent_id,child_id,relationship_type",
+                "parent_id,child_id",
+            ),
             ("alias", "person_id,value", "person_id,value"),
             (
                 "source",
@@ -136,7 +140,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 ("DELETE", insert("OLD"), delete("OLD")),
                 ("UPDATE", update("OLD", "NEW"), update("NEW", "OLD")),
             ] {
-                if trigger_version < 7 {
+                if trigger_version < 8 {
                     connection.execute_batch(&format!(
                         "DROP TRIGGER IF EXISTS _undo_{table}_{operation};"
                     ))?;
@@ -152,7 +156,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 ))?;
             }
         }
-        connection.execute("UPDATE _undo_meta SET trigger_version=7 WHERE id=1", [])?;
+        connection.execute("UPDATE _undo_meta SET trigger_version=8 WHERE id=1", [])?;
         connection.execute_batch("COMMIT;")
     })();
     if result.is_err() {
@@ -195,16 +199,17 @@ fn change_description(table: &str, operation: &str) -> String {
             }
             text
         }
-        "parent_child" => format!(
-            "'{} parent link: ' || {} || ' → ' || {}",
-            if operation == "DELETE" {
-                "Removed"
-            } else {
-                "Added"
-            },
-            person("parent_id"),
-            person("child_id")
-        ),
+        "parent_child" => {
+            let mut text = format!(
+                "'{verb} parent link: ' || {} || ' → ' || {}",
+                person("parent_id"),
+                person("child_id")
+            );
+            if operation == "UPDATE" {
+                text.push_str(&differences(&[("relationship_type", "Relationship type")]));
+            }
+            text
+        }
         "alias" => format!(
             "'{verb} alternate name: ' || {row}.value || ' for ' || {}",
             person("person_id")

@@ -48,6 +48,9 @@ struct EchelonApp {
     selected_parent: Option<String>,
     parent_query: PersonPickerState,
     parent_query_for: Option<String>,
+    new_parent_relationship_type: String,
+    editing_relationship: Option<(String, String)>,
+    editing_relationship_type: String,
     edit_name: String,
     edit_place: String,
     edit_sex: String,
@@ -222,6 +225,9 @@ impl EchelonApp {
             selected_parent: None,
             parent_query: PersonPickerState::default(),
             parent_query_for: None,
+            new_parent_relationship_type: "Biological".into(),
+            editing_relationship: None,
+            editing_relationship_type: "Biological".into(),
             edit_name: String::new(),
             edit_place: String::new(),
             edit_sex: String::new(),
@@ -633,10 +639,11 @@ impl EchelonApp {
             self.notice = "Database unavailable. Nothing was saved.".into();
             return;
         };
-        match store.add_parent(parent_id, child_id) {
+        match store.add_parent_with_type(parent_id, child_id, &self.new_parent_relationship_type) {
             Ok(()) => {
                 self.links.push((parent_id.to_owned(), child_id.to_owned()));
                 self.selected_parent = None;
+                self.new_parent_relationship_type = "Biological".into();
                 self.notice = "Parent relationship saved.".into();
             }
             Err(error) => self.notice = format!("Relationship not saved: {error}"),
@@ -963,6 +970,20 @@ impl EchelonApp {
         if enriched_source_count > 0 {
             return Err(format!(
                 "GEDCOM export stopped: the current export path cannot preserve metadata on {enriched_source_count} source record(s). The database was not changed."
+            ));
+        }
+        let non_biological_count = self
+            .links
+            .iter()
+            .try_fold(0usize, |count, (parent, child)| {
+                store
+                    .relationship_type(parent, child)
+                    .map(|kind| count + usize::from(kind != "Biological"))
+            })
+            .map_err(|error| format!("Cannot check relationship types before export: {error}"))?;
+        if non_biological_count > 0 {
+            return Err(format!(
+                "GEDCOM export stopped: the current export path cannot preserve the recorded relationship type on {non_biological_count} parent/child link(s) (adoptive, step, foster, guardian, or other). The database was not changed."
             ));
         }
         let text = echelon::gedcom::write_with_data(
@@ -1855,6 +1876,7 @@ impl EchelonApp {
             let child_ids = self.cached_children(&person.id);
             let mut link_request = None;
             let mut unlink_action = None;
+            let mut save_relationship = None;
             card_frame(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.heading("Family");
@@ -1865,18 +1887,49 @@ impl EchelonApp {
                     } else {
                         for id in ids {
                             if let Some(relative) = self.people.iter().find(|p| p.id == id) {
+                                let pair = if title == "Parents" {
+                                    (id.clone(), person.id.clone())
+                                } else {
+                                    (person.id.clone(), id.clone())
+                                };
+                                let kind = self
+                                    .store
+                                    .as_ref()
+                                    .and_then(|store| store.relationship_type(&pair.0, &pair.1).ok())
+                                    .unwrap_or_else(|| "Biological".to_owned());
                                 ui.horizontal(|ui| {
                                     if ui.link(format!("{} · {}", relative.name, id)).clicked() {
                                         navigate = Some(id.clone());
                                     }
+                                    if kind != "Biological" {
+                                        ui.small(format!("({kind})"));
+                                    }
+                                    if ui.small_button("Edit type").clicked() {
+                                        self.editing_relationship = Some(pair.clone());
+                                        self.editing_relationship_type = kind.clone();
+                                    }
                                     if ui.small_button("Unlink…").clicked() {
-                                        self.pending_unlink = Some(if title == "Parents" {
-                                            (id.clone(), person.id.clone())
-                                        } else {
-                                            (person.id.clone(), id.clone())
-                                        });
+                                        self.pending_unlink = Some(pair.clone());
                                     }
                                 });
+                                if self.editing_relationship.as_ref() == Some(&pair) {
+                                    ui.horizontal(|ui| {
+                                        relationship_type_picker(
+                                            ui,
+                                            ("edit_relationship_type", &pair),
+                                            &mut self.editing_relationship_type,
+                                        );
+                                        if ui.small_button("Save").clicked() {
+                                            save_relationship = Some((
+                                                pair.clone(),
+                                                self.editing_relationship_type.clone(),
+                                            ));
+                                        }
+                                        if ui.small_button("Cancel").clicked() {
+                                            self.editing_relationship = None;
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
@@ -1892,6 +1945,11 @@ impl EchelonApp {
                 excluded.insert(person.id.as_str());
                 person_picker(ui, ("parent_picker", &person.id), &self.people, &excluded,
                     &mut self.selected_parent, &mut self.parent_query);
+                relationship_type_picker(
+                    ui,
+                    "new_parent_relationship_type",
+                    &mut self.new_parent_relationship_type,
+                );
                 if ui
                     .add_enabled(
                         self.selected_parent.is_some(),
@@ -1921,6 +1979,17 @@ impl EchelonApp {
             }
             if let Some(parent) = link_request {
                 self.link_parent(&parent);
+            }
+            if let Some(((parent_id, child_id), kind)) = save_relationship {
+                if let Some(store) = self.store.as_mut() {
+                    match store.set_relationship_type(&parent_id, &child_id, &kind) {
+                        Ok(()) => {
+                            self.editing_relationship = None;
+                            self.notice = "Relationship type updated.".into();
+                        }
+                        Err(error) => self.notice = format!("Relationship type not saved: {error}"),
+                    }
+                }
             }
         }
         if let Some(id) = navigate {
@@ -4285,6 +4354,28 @@ fn person_picker(
         .response
 }
 
+const RELATIONSHIP_TYPES: [&str; 6] = [
+    "Biological",
+    "Adoptive",
+    "Step",
+    "Foster",
+    "Guardian",
+    "Other",
+];
+
+fn relationship_type_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, kind: &mut String) {
+    ui.horizontal(|ui| {
+        ui.label("Relationship type");
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(kind.as_str())
+            .show_ui(ui, |ui| {
+                for value in RELATIONSHIP_TYPES {
+                    ui.selectable_value(kind, value.to_owned(), value);
+                }
+            });
+    });
+}
+
 fn fact_status_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, status: &mut String) {
     ui.horizontal(|ui| {
         ui.label("Conclusion status");
@@ -6204,6 +6295,118 @@ mod tests {
     }
 
     #[test]
+    fn family_tab_links_a_parent_with_a_type_and_lets_the_type_be_edited() {
+        fn labels(shape: &egui::epaint::Shape, output: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => output.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        labels(shape, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn frame(
+            ctx: &egui::Context,
+            app: &mut EchelonApp,
+            events: Vec<egui::Event>,
+        ) -> Vec<(String, egui::Pos2)> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 2200.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_app(ui),
+            );
+            let mut text = Vec::new();
+            for shape in &output.shapes {
+                labels(&shape.shape, &mut text);
+            }
+            text
+        }
+        fn click(ctx: &egui::Context, app: &mut EchelonApp, pos: egui::Pos2) {
+            for pressed in [true, false] {
+                frame(
+                    ctx,
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        }
+        fn find(text: &[(String, egui::Pos2)], label: &str) -> egui::Pos2 {
+            text.iter()
+                .find(|(found, _)| found == label)
+                .unwrap_or_else(|| panic!("label {label:?} not found in {text:?}"))
+                .1
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("family-ui.ech"));
+        app.new_name = "Birth Parent".into();
+        app.save_person();
+        let parent_id = app.selected_id.clone().unwrap();
+        app.new_name = "Child Person".into();
+        app.save_person();
+        let child_id = app.selected_id.clone().unwrap();
+        app.profile_tab = ProfileTab::Family;
+        app.selected_parent = Some(parent_id.clone());
+        app.new_parent_relationship_type = "Adoptive".into();
+
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Palette::default_theme());
+        let text = frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, find(&text, "Link parent"));
+
+        assert_eq!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .relationship_type(&parent_id, &child_id)
+                .unwrap(),
+            "Adoptive"
+        );
+        let text = frame(&ctx, &mut app, vec![]);
+        assert!(text.iter().any(|(label, _)| label == "(Adoptive)"));
+
+        click(&ctx, &mut app, find(&text, "Edit type"));
+        assert_eq!(
+            app.editing_relationship,
+            Some((parent_id.clone(), child_id.clone()))
+        );
+        app.editing_relationship_type = "Guardian".into();
+        let text = frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, find(&text, "Save"));
+
+        assert_eq!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .relationship_type(&parent_id, &child_id)
+                .unwrap(),
+            "Guardian"
+        );
+        assert!(app.editing_relationship.is_none());
+        let text = frame(&ctx, &mut app, vec![]);
+        assert!(text.iter().any(|(label, _)| label == "(Guardian)"));
+    }
+
+    #[test]
     fn person_picker_stays_open_for_filter_clicks_and_typing_then_selects_result() {
         fn frame(
             ctx: &egui::Context,
@@ -6418,6 +6621,38 @@ mod tests {
         reopened.prepare_spouse_form(a);
         assert!(reopened.spouse_suggestions.is_empty());
         assert_eq!(reopened.marriages.len(), 1);
+    }
+
+    #[test]
+    fn gedcom_export_stops_when_a_non_biological_relationship_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("adoption.ech");
+        let mut app = EchelonApp::open(&path);
+        app.new_name = "Parent".into();
+        app.save_person();
+        let parent = app.selected_id.clone().unwrap();
+        app.new_name = "Child".into();
+        app.save_person();
+        let child = app.selected_id.clone().unwrap();
+        app.store
+            .as_mut()
+            .unwrap()
+            .add_parent_with_type(&parent, &child, "Adoptive")
+            .unwrap();
+        app.links.push((parent.clone(), child.clone()));
+        let target = dir.path().join("adoption.ged");
+        let error = app.export_gedcom_file(&target).unwrap_err();
+        assert!(error.contains("relationship type"), "{error}");
+        assert!(!target.exists());
+
+        // A plain biological link still exports normally.
+        app.store
+            .as_mut()
+            .unwrap()
+            .set_relationship_type(&parent, &child, "Biological")
+            .unwrap();
+        app.export_gedcom_file(&target).unwrap();
+        assert!(target.exists());
     }
 
     #[test]
