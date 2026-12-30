@@ -10,6 +10,16 @@
   `fact_place` table creation is likewise idempotent.
 
 ### Added
+- A Media tab on each profile manages images, documents, audio, and video
+  by reference: a file path, a kind, an optional caption, date, place, and
+  source link, free-text notes (a transcription or description), and links
+  to any number of people. The original file is never copied, moved, or
+  edited. Images show an inline thumbnail and a larger "View" preview;
+  every record shows a warning with a "Locate file…" picker when its path
+  no longer resolves. Schema v21 adds the `media` and `media_person`
+  tables. Deleting a person or source detaches its link; deleting a media
+  record never touches the file on disk. GEDCOM export stops whenever any
+  media record exists, the same guard pattern used elsewhere.
 - Research checklist items now carry a priority (High/Medium/Low), a due
   date, a place, an optional link to a second ("related") person, an
   optional source link, and a completion note filled in once marked done.

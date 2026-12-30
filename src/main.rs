@@ -46,6 +46,29 @@ struct EchelonApp {
     collection_name: String,
     collection_description: String,
     collection_repository_id: Option<String>,
+    media_picker_dir: std::path::PathBuf,
+    media_picker_location: String,
+    media_picker_location_error: Option<String>,
+    media_picker_open: bool,
+    media_new_path: String,
+    media_new_kind: String,
+    media_new_caption: String,
+    media_new_date: String,
+    media_new_place: String,
+    media_new_source_id: Option<String>,
+    media_new_notes: String,
+    media_new_people: Vec<String>,
+    media_people_query: PersonPickerState,
+    media_source_query: String,
+    editing_media: Option<String>,
+    media_edit_caption: String,
+    media_edit_date: String,
+    media_edit_place: String,
+    media_edit_source_id: Option<String>,
+    media_edit_notes: String,
+    pending_delete_media: Option<String>,
+    viewing_media: Option<String>,
+    relocating_media: Option<String>,
     spouse_form_for: Option<String>,
     spouse_suggestions: Vec<(String, usize)>,
     selected_spouse: Option<String>,
@@ -162,6 +185,7 @@ enum ProfileTab {
     Family,
     Timeline,
     Sources,
+    Media,
     Notes,
     Research,
     Facts,
@@ -258,6 +282,35 @@ impl EchelonApp {
             collection_name: String::new(),
             collection_description: String::new(),
             collection_repository_id: None,
+            media_picker_dir: std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    path.parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf()
+                }),
+            media_picker_location: String::new(),
+            media_picker_location_error: None,
+            media_picker_open: false,
+            media_new_path: String::new(),
+            media_new_kind: "Image".into(),
+            media_new_caption: String::new(),
+            media_new_date: String::new(),
+            media_new_place: String::new(),
+            media_new_source_id: None,
+            media_new_notes: String::new(),
+            media_new_people: Vec::new(),
+            media_people_query: PersonPickerState::default(),
+            media_source_query: String::new(),
+            editing_media: None,
+            media_edit_caption: String::new(),
+            media_edit_date: String::new(),
+            media_edit_place: String::new(),
+            media_edit_source_id: None,
+            media_edit_notes: String::new(),
+            pending_delete_media: None,
+            viewing_media: None,
+            relocating_media: None,
             spouse_form_for: None,
             spouse_suggestions: Vec::new(),
             selected_spouse: None,
@@ -1442,6 +1495,15 @@ impl EchelonApp {
                 "GEDCOM export stopped: the current export path cannot preserve the recorded partnership type on {non_marriage_partnership_count} spouse link(s) (civil union, religious union, informal, or unknown). The database was not changed."
             ));
         }
+        let media_count = store
+            .load_media()
+            .map_err(|error| format!("Cannot check media records before export: {error}"))?
+            .len();
+        if media_count > 0 {
+            return Err(format!(
+                "GEDCOM export stopped: the current export path cannot preserve {media_count} media record(s) (images, documents, audio, or video). The database was not changed."
+            ));
+        }
         let text = echelon::gedcom::write_with_data(
             &self.people,
             &self.links,
@@ -1979,6 +2041,7 @@ impl EchelonApp {
             ProfileTab::Family => self.draw_profile_family(ui, pal, &person),
             ProfileTab::Timeline => self.draw_profile_timeline(ui, pal, &person),
             ProfileTab::Sources => self.draw_profile_sources(ui, pal),
+            ProfileTab::Media => self.draw_profile_media(ui, pal, &person),
             ProfileTab::Notes => self.draw_profile_notes(ui, pal, &person),
             ProfileTab::Research => self.draw_profile_research(ui, pal, &person),
             ProfileTab::Facts => self.draw_profile_facts(ui, pal, &person),
@@ -2098,6 +2161,7 @@ impl EchelonApp {
                 (ProfileTab::Family, "Family".to_owned()),
                 (ProfileTab::Timeline, "Timeline".to_owned()),
                 (ProfileTab::Sources, "Sources".to_owned()),
+                (ProfileTab::Media, "Media".to_owned()),
                 (
                     ProfileTab::Notes,
                     if person
@@ -3528,6 +3592,414 @@ impl EchelonApp {
                 }
             }
         }
+    }
+
+    fn draw_profile_media(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
+        let media = self
+            .store
+            .as_ref()
+            .map(|store| store.load_media().unwrap_or_default())
+            .unwrap_or_default();
+        let sources = self
+            .store
+            .as_ref()
+            .map(|store| store.load_sources().unwrap_or_default())
+            .unwrap_or_default();
+        let mut add_media = false;
+        let mut save_media = None;
+        let mut delete_media = None;
+        let mut link_person = None;
+        let mut unlink_person = None;
+        let mut relocate_media = None;
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Media");
+            ui.label(
+                egui::RichText::new(
+                    "Images, documents, audio, and video, kept by reference to the original \
+                     file. Echelon never copies, moves, or edits the file itself.",
+                )
+                .color(pal.muted),
+            );
+            ui.add_space(10.0);
+            if media.is_empty() {
+                ui.label("No media yet.");
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("profile_media_list")
+                .max_height(480.0)
+                .show(ui, |ui| {
+                    for item in &media {
+                        self.draw_media_item(
+                            ui,
+                            pal,
+                            item,
+                            &sources,
+                            &mut save_media,
+                            &mut delete_media,
+                            &mut link_person,
+                            &mut unlink_person,
+                        );
+                        ui.add_space(8.0);
+                    }
+                });
+            ui.separator();
+            ui.label(egui::RichText::new("Add media").strong());
+            if self.media_new_path.is_empty() {
+                if ui.button("Choose file…").clicked() {
+                    self.media_picker_open = true;
+                    self.media_picker_location = self.media_picker_dir.display().to_string();
+                    self.media_picker_location_error = None;
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&self.media_new_path).strong());
+                    if ui.small_button("Change file…").clicked() {
+                        self.media_picker_open = true;
+                    }
+                });
+            }
+            if self.media_picker_open {
+                if self.relocating_media.is_some() {
+                    ui.label(egui::RichText::new("Choose the file's new location:").strong());
+                }
+                if let Some(path) = file_browser(
+                    ui,
+                    pal,
+                    &mut self.media_picker_dir,
+                    &mut self.media_picker_location,
+                    &mut self.media_picker_location_error,
+                    |_| true,
+                    "No files in this folder.",
+                ) {
+                    if let Some(id) = self.relocating_media.take() {
+                        relocate_media = Some((id, path.display().to_string()));
+                    } else {
+                        self.media_new_kind = guess_media_kind(&path.display().to_string()).into();
+                        self.media_new_path = path.display().to_string();
+                    }
+                    self.media_picker_open = false;
+                }
+            }
+            if !self.media_new_path.is_empty() {
+                media_kind_picker(ui, "new_media_kind", &mut self.media_new_kind);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.media_new_caption)
+                        .hint_text("Caption (optional)")
+                        .desired_width(ui.available_width()),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Date");
+                    ui.add(egui::TextEdit::singleline(&mut self.media_new_date));
+                    ui.label("Place");
+                    ui.add(egui::TextEdit::singleline(&mut self.media_new_place));
+                });
+                source_picker(
+                    ui,
+                    "new_media_source",
+                    &sources,
+                    &mut self.media_new_source_id,
+                    &mut self.media_source_query,
+                );
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.media_new_notes)
+                        .hint_text("Transcription or description (optional)")
+                        .desired_rows(2)
+                        .desired_width(ui.available_width()),
+                );
+                ui.label("People shown or concerned:");
+                ui.horizontal_wrapped(|ui| {
+                    for id in &self.media_new_people {
+                        let name = self
+                            .people
+                            .iter()
+                            .find(|p| &p.id == id)
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("Unknown");
+                        ui.label(name);
+                    }
+                });
+                let excluded: std::collections::HashSet<&str> =
+                    self.media_new_people.iter().map(String::as_str).collect();
+                let mut chosen = None;
+                person_picker(
+                    ui,
+                    "new_media_person",
+                    &self.people,
+                    &excluded,
+                    &mut chosen,
+                    &mut self.media_people_query,
+                );
+                if let Some(id) = chosen {
+                    self.media_new_people.push(id);
+                }
+                if !self.media_new_people.contains(&person.id) {
+                    if ui
+                        .small_button(format!("Add {} to this list", person.name))
+                        .clicked()
+                    {
+                        self.media_new_people.push(person.id.clone());
+                    }
+                }
+                if ui
+                    .add_enabled(self.store.is_some(), egui::Button::new("Add media"))
+                    .clicked()
+                {
+                    add_media = true;
+                }
+            }
+        });
+        if let Some(store) = self.store.as_mut() {
+            if add_media {
+                match store.add_media(
+                    &self.media_new_path,
+                    &self.media_new_kind,
+                    Some(&self.media_new_caption),
+                    Some(&self.media_new_date),
+                    Some(&self.media_new_place),
+                    self.media_new_source_id.as_deref(),
+                    Some(&self.media_new_notes),
+                    &self.media_new_people,
+                ) {
+                    Ok(_) => {
+                        self.media_new_path.clear();
+                        self.media_new_kind = "Image".into();
+                        self.media_new_caption.clear();
+                        self.media_new_date.clear();
+                        self.media_new_place.clear();
+                        self.media_new_source_id = None;
+                        self.media_new_notes.clear();
+                        self.media_new_people.clear();
+                        self.notice = "Media added.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not add media: {error}"),
+                }
+            }
+            if let Some(id) = save_media {
+                match store.update_media(
+                    &id,
+                    Some(&self.media_edit_caption),
+                    Some(&self.media_edit_date),
+                    Some(&self.media_edit_place),
+                    self.media_edit_source_id.as_deref(),
+                    Some(&self.media_edit_notes),
+                ) {
+                    Ok(()) => {
+                        self.editing_media = None;
+                        self.notice = "Media updated.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not update media: {error}"),
+                }
+            }
+            if let Some(id) = delete_media {
+                match store.delete_media(&id) {
+                    Ok(()) => {
+                        self.pending_delete_media = None;
+                        self.notice = "Media removed.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not remove media: {error}"),
+                }
+            }
+            if let Some((media_id, person_id)) = link_person {
+                if let Err(error) = store.link_media_person(&media_id, &person_id) {
+                    self.notice = format!("Could not link person to media: {error}");
+                }
+            }
+            if let Some((media_id, person_id)) = unlink_person {
+                if let Err(error) = store.unlink_media_person(&media_id, &person_id) {
+                    self.notice = format!("Could not unlink person from media: {error}");
+                }
+            }
+            if let Some((id, path)) = relocate_media {
+                match store.set_media_path(&id, &path) {
+                    Ok(()) => self.notice = "Media file relocated.".into(),
+                    Err(error) => self.notice = format!("Could not relocate media file: {error}"),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_media_item(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: Palette,
+        item: &echelon::Media,
+        sources: &[echelon::Source],
+        save_media: &mut Option<String>,
+        delete_media: &mut Option<String>,
+        link_person: &mut Option<(String, String)>,
+        unlink_person: &mut Option<(String, String)>,
+    ) {
+        let missing = !Path::new(&item.path).exists();
+        egui::Frame::new()
+            .fill(pal.card)
+            .corner_radius(8)
+            .inner_margin(16)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if item.kind == "Image" && !missing {
+                        ui.add(
+                            egui::Image::from_uri(format!("file://{}", item.path))
+                                .fit_to_exact_size(egui::vec2(72.0, 72.0))
+                                .corner_radius(4),
+                        );
+                    } else {
+                        ui.label(egui::RichText::new(format!("[{}]", item.kind)).strong());
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                item.caption.clone().unwrap_or_else(|| item.path.clone()),
+                            )
+                            .strong(),
+                        );
+                        ui.small(&item.path);
+                    });
+                });
+                if missing {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "⚠ File not found. It may have been moved or deleted.",
+                            )
+                            .color(pal.accent_deep),
+                        );
+                        if ui.small_button("Locate file…").clicked() {
+                            self.relocating_media = Some(item.id.clone());
+                            self.media_picker_open = true;
+                            self.media_picker_location =
+                                self.media_picker_dir.display().to_string();
+                            self.media_picker_location_error = None;
+                        }
+                    });
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(date) = item.media_date.as_deref().filter(|d| !d.trim().is_empty())
+                    {
+                        ui.small(date);
+                    }
+                    if let Some(place) = item.place.as_deref().filter(|p| !p.trim().is_empty()) {
+                        ui.small(format!("· {place}"));
+                    }
+                    if let Some(source) = item
+                        .source_id
+                        .as_deref()
+                        .and_then(|id| sources.iter().find(|source| source.id == id))
+                    {
+                        ui.small(format!("· Source: {}", source.title));
+                    }
+                });
+                if !item.people.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small("People:");
+                        for id in &item.people {
+                            let name = self
+                                .people
+                                .iter()
+                                .find(|p| &p.id == id)
+                                .map(|p| p.name.as_str())
+                                .unwrap_or("Unknown");
+                            ui.small(name);
+                            if ui.small_button("×").clicked() {
+                                *unlink_person = Some((item.id.clone(), id.clone()));
+                            }
+                        }
+                    });
+                }
+                if let Some(notes) = item.notes.as_deref().filter(|n| !n.trim().is_empty()) {
+                    ui.label(egui::RichText::new(notes).color(pal.muted));
+                }
+                ui.horizontal(|ui| {
+                    if item.kind == "Image" && !missing {
+                        let viewing = self.viewing_media.as_deref() == Some(item.id.as_str());
+                        if ui
+                            .small_button(if viewing { "Hide" } else { "View" })
+                            .clicked()
+                        {
+                            self.viewing_media = if viewing { None } else { Some(item.id.clone()) };
+                        }
+                    }
+                    if ui.small_button("Edit").clicked() {
+                        self.editing_media = Some(item.id.clone());
+                        self.media_edit_caption = item.caption.clone().unwrap_or_default();
+                        self.media_edit_date = item.media_date.clone().unwrap_or_default();
+                        self.media_edit_place = item.place.clone().unwrap_or_default();
+                        self.media_edit_source_id = item.source_id.clone();
+                        self.media_edit_notes = item.notes.clone().unwrap_or_default();
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        self.pending_delete_media = Some(item.id.clone());
+                    }
+                });
+                if self.viewing_media.as_deref() == Some(item.id.as_str()) {
+                    ui.add(
+                        egui::Image::from_uri(format!("file://{}", item.path))
+                            .max_width(ui.available_width().min(640.0)),
+                    );
+                }
+                if self.editing_media.as_deref() == Some(item.id.as_str()) {
+                    ui.separator();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.media_edit_caption)
+                            .hint_text("Caption")
+                            .desired_width(ui.available_width()),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Date");
+                        ui.add(egui::TextEdit::singleline(&mut self.media_edit_date));
+                        ui.label("Place");
+                        ui.add(egui::TextEdit::singleline(&mut self.media_edit_place));
+                    });
+                    source_picker(
+                        ui,
+                        ("edit_media_source", &item.id),
+                        sources,
+                        &mut self.media_edit_source_id,
+                        &mut self.media_source_query,
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.media_edit_notes)
+                            .hint_text("Transcription or description")
+                            .desired_rows(2)
+                            .desired_width(ui.available_width()),
+                    );
+                    let excluded: std::collections::HashSet<&str> =
+                        item.people.iter().map(String::as_str).collect();
+                    let mut chosen = None;
+                    person_picker(
+                        ui,
+                        ("edit_media_person", &item.id),
+                        &self.people,
+                        &excluded,
+                        &mut chosen,
+                        &mut self.media_people_query,
+                    );
+                    if let Some(id) = chosen {
+                        *link_person = Some((item.id.clone(), id));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            *save_media = Some(item.id.clone());
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            self.editing_media = None;
+                        }
+                    });
+                }
+                if self.pending_delete_media.as_deref() == Some(item.id.as_str()) {
+                    ui.label("Remove this media record? The original file is never deleted.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Confirm remove media").clicked() {
+                            *delete_media = Some(item.id.clone());
+                        }
+                        if ui.small_button("Keep media").clicked() {
+                            self.pending_delete_media = None;
+                        }
+                    });
+                }
+            });
     }
 
     fn draw_profile_notes(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
@@ -5532,6 +6004,37 @@ fn source_quality_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, quality: &
     });
 }
 
+fn media_kind_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, kind: &mut String) {
+    ui.horizontal(|ui| {
+        ui.label("Kind");
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(kind.as_str())
+            .show_ui(ui, |ui| {
+                for value in Store::MEDIA_KINDS {
+                    if ui.selectable_label(kind.as_str() == value, value).clicked() {
+                        *kind = value.to_owned();
+                    }
+                }
+            });
+    });
+}
+
+/// Guesses a media kind from a file's extension, for a sensible default the
+/// user can still change; unrecognized extensions default to Document.
+fn guess_media_kind(path: &str) -> &'static str {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    match extension.as_str() {
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "tif" | "tiff" => "Image",
+        "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" => "Audio",
+        "mp4" | "mov" | "avi" | "mkv" | "webm" => "Video",
+        _ => "Document",
+    }
+}
+
 fn priority_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, priority: &mut String) {
     ui.horizontal(|ui| {
         ui.label("Priority");
@@ -6590,6 +7093,7 @@ fn main() -> eframe::Result {
         "Echelon — Genealogy",
         options,
         Box::new(move |cc| {
+            egui_extras::install_image_loaders(&cc.egui_ctx);
             apply_theme(&cc.egui_ctx, Palette::by_name(&theme_name));
             let mut app = EchelonApp::open(&path);
             app.recent_databases =
@@ -8138,6 +8642,129 @@ mod tests {
     }
 
     #[test]
+    fn media_tab_adds_a_file_links_a_person_and_warns_when_the_file_goes_missing() {
+        fn labels(shape: &egui::epaint::Shape, output: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => output.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        labels(shape, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn frame(ctx: &egui::Context, app: &mut EchelonApp) -> Vec<(String, egui::Pos2)> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 2600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.draw_app(ui),
+            );
+            let mut text = Vec::new();
+            for shape in &output.shapes {
+                labels(&shape.shape, &mut text);
+            }
+            text
+        }
+        fn click(ctx: &egui::Context, app: &mut EchelonApp, pos: egui::Pos2) {
+            for pressed in [true, false] {
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1440.0, 2600.0),
+                        )),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ui| app.draw_app(ui),
+                );
+            }
+        }
+        fn find(text: &[(String, egui::Pos2)], label: &str) -> egui::Pos2 {
+            text.iter()
+                .rev()
+                .find(|(found, _)| found == label)
+                .unwrap_or_else(|| panic!("label {label:?} not found in {text:?}"))
+                .1
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let files_dir = dir.path().join("files");
+        std::fs::create_dir(&files_dir).unwrap();
+        std::fs::write(files_dir.join("report.pdf"), b"not a real pdf").unwrap();
+
+        let mut app = EchelonApp::open(&dir.path().join("media.ech"));
+        app.new_name = "Alex".into();
+        app.save_person();
+        app.profile_tab = ProfileTab::Media;
+        app.media_picker_dir = files_dir.clone();
+        app.media_picker_location = files_dir.display().to_string();
+        app.media_picker_open = true;
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Palette::default_theme());
+
+        // Pick the file from the browser; the kind is guessed from its extension.
+        let text = frame(&ctx, &mut app);
+        click(&ctx, &mut app, find(&text, "report.pdf"));
+        assert_eq!(app.media_new_kind, "Document");
+        assert!(app.media_new_path.ends_with("report.pdf"));
+
+        app.media_new_caption = "Will excerpt".into();
+        let text = frame(&ctx, &mut app);
+        click(&ctx, &mut app, find(&text, "Add Alex to this list"));
+        let text = frame(&ctx, &mut app);
+        click(&ctx, &mut app, find(&text, "Add media"));
+
+        let media = app.store.as_ref().unwrap().load_media().unwrap();
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].caption.as_deref(), Some("Will excerpt"));
+        assert_eq!(media[0].kind, "Document");
+        assert_eq!(media[0].people, vec![app.selected_id.clone().unwrap()]);
+
+        let text = frame(&ctx, &mut app);
+        assert!(text.iter().any(|(label, _)| label == "Will excerpt"));
+
+        // Moving the file away surfaces the missing-file warning on reload.
+        std::fs::remove_file(files_dir.join("report.pdf")).unwrap();
+        let text = frame(&ctx, &mut app);
+        assert!(
+            text.iter()
+                .any(|(label, _)| label.contains("File not found"))
+        );
+
+        // Relocating points the record at the file's new location.
+        std::fs::write(files_dir.join("report-v2.pdf"), b"replacement file").unwrap();
+        click(&ctx, &mut app, find(&text, "Locate file…"));
+        let text = frame(&ctx, &mut app);
+        click(&ctx, &mut app, find(&text, "report-v2.pdf"));
+        let media = app.store.as_ref().unwrap().load_media().unwrap();
+        assert!(media[0].path.ends_with("report-v2.pdf"));
+        let text = frame(&ctx, &mut app);
+        assert!(
+            !text
+                .iter()
+                .any(|(label, _)| label.contains("File not found"))
+        );
+    }
+
+    #[test]
     fn research_queue_sorts_by_priority_and_edits_details_and_a_completion_note() {
         fn labels(shape: &egui::epaint::Shape, output: &mut Vec<(String, egui::Pos2)>) {
             match shape {
@@ -8715,6 +9342,25 @@ mod tests {
 
         let store = app.store.as_mut().unwrap();
         store.set_source_repository(&source.id, None).unwrap();
+        app.export_gedcom_file(&target).unwrap();
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn gedcom_export_stops_when_a_media_record_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media-export.ech");
+        let mut app = EchelonApp::open(&path);
+        let store = app.store.as_mut().unwrap();
+        let media = store
+            .add_media("/tmp/photo.jpg", "Image", None, None, None, None, None, &[])
+            .unwrap();
+        let target = dir.path().join("media-export.ged");
+        let error = app.export_gedcom_file(&target).unwrap_err();
+        assert!(error.contains("media record"), "{error}");
+        assert!(!target.exists());
+
+        app.store.as_mut().unwrap().delete_media(&media.id).unwrap();
         app.export_gedcom_file(&target).unwrap();
         assert!(target.exists());
     }

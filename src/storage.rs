@@ -1,6 +1,6 @@
 use crate::{
-    Collection, Event, Fact, FactCitation, Person, Relationship, Repository, ResearchItem, Source,
-    StructuredPlace,
+    Collection, Event, Fact, FactCitation, Media, Person, Relationship, Repository, ResearchItem,
+    Source, StructuredPlace,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
@@ -56,7 +56,7 @@ impl Store {
         check.prepare("SELECT id, name, birth_place FROM person LIMIT 0")?;
         check.prepare("SELECT parent_id, child_id FROM parent_child LIMIT 0")?;
         let version: i64 = check.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 20 {
+        if version > 21 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
@@ -72,13 +72,13 @@ impl Store {
         }
         let connection = Connection::open(path)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 20 {
+        if version > 21 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
         }
         // Preserve the original file before any schema upgrade.
-        if version < 20 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
+        if version < 21 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
             crate::safety::create_backup(&connection, path)?;
         }
         connection.execute_batch(
@@ -513,6 +513,33 @@ impl Store {
                     "ALTER TABLE research_item ADD COLUMN source_id INTEGER REFERENCES source(id);",
                 )?;
                 connection.execute_batch("PRAGMA user_version = 20; COMMIT;")
+            })()
+            .or_else(|error| {
+                let _ = connection.execute_batch("ROLLBACK;");
+                Err(error)
+            })?;
+        }
+        if version < 21 {
+            (|| -> rusqlite::Result<()> {
+                connection.execute_batch("BEGIN IMMEDIATE;")?;
+                connection.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS media (
+                        id INTEGER PRIMARY KEY,
+                        path TEXT NOT NULL CHECK (length(trim(path)) > 0),
+                        kind TEXT NOT NULL CHECK (kind IN ('Image', 'Document', 'Audio', 'Video')),
+                        caption TEXT,
+                        media_date TEXT,
+                        place TEXT,
+                        source_id INTEGER REFERENCES source(id),
+                        notes TEXT
+                     );
+                     CREATE TABLE IF NOT EXISTS media_person (
+                        media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+                        person_id INTEGER NOT NULL REFERENCES person(id) ON DELETE CASCADE,
+                        PRIMARY KEY (media_id, person_id)
+                     );",
+                )?;
+                connection.execute_batch("PRAGMA user_version = 21; COMMIT;")
             })()
             .or_else(|error| {
                 let _ = connection.execute_batch("ROLLBACK;");
@@ -1868,6 +1895,10 @@ impl Store {
                 "UPDATE research_item SET source_id = NULL WHERE source_id = ?1",
                 params![db_id],
             )?;
+            tx.execute(
+                "UPDATE media SET source_id = NULL WHERE source_id = ?1",
+                params![db_id],
+            )?;
             let removed = tx.execute("DELETE FROM source WHERE id = ?1", params![db_id])?;
             if removed != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -2145,6 +2176,199 @@ impl Store {
             })
         })?
         .collect()
+    }
+
+    pub const MEDIA_KINDS: [&'static str; 4] = ["Image", "Document", "Audio", "Video"];
+
+    pub fn load_media(&self) -> rusqlite::Result<Vec<Media>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT id, path, kind, caption, media_date, place, source_id, notes \
+             FROM media ORDER BY id DESC",
+        )?;
+        let mut media = stmt
+            .query_map([], |row| {
+                Ok(Media {
+                    id: format!("M{}", row.get::<_, i64>(0)?),
+                    path: row.get(1)?,
+                    kind: row.get(2)?,
+                    caption: row.get(3)?,
+                    media_date: row.get(4)?,
+                    place: row.get(5)?,
+                    source_id: row.get::<_, Option<i64>>(6)?.map(|id| format!("S{id}")),
+                    notes: row.get(7)?,
+                    people: Vec::new(),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut link_stmt = self
+            .connection
+            .prepare("SELECT media_id, person_id FROM media_person ORDER BY person_id")?;
+        let links = link_stmt
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (media_id, person_id) in links {
+            let media_id = format!("M{media_id}");
+            if let Some(item) = media.iter_mut().find(|item| item.id == media_id) {
+                item.people.push(format!("I{person_id}"));
+            }
+        }
+        Ok(media)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_media(
+        &mut self,
+        path: &str,
+        kind: &str,
+        caption: Option<&str>,
+        media_date: Option<&str>,
+        place: Option<&str>,
+        source_id: Option<&str>,
+        notes: Option<&str>,
+        people: &[String],
+    ) -> rusqlite::Result<Media> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "Media path cannot be empty".into(),
+            ));
+        }
+        if !Self::MEDIA_KINDS.contains(&kind) {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "Unknown media kind: {kind}"
+            )));
+        }
+        let caption = clean_optional(caption);
+        let media_date = clean_optional(media_date);
+        let place = clean_optional(place);
+        let notes = clean_optional(notes);
+        let source_id = source_id.map(|id| parse_prefixed(id, 'S')).transpose()?;
+        let person_ids = people
+            .iter()
+            .map(|id| parse_prefixed(id, 'I'))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.edit("Add media", |store| {
+            let tx = store.connection.savepoint()?;
+            tx.execute(
+                "INSERT INTO media(path, kind, caption, media_date, place, source_id, notes) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![path, kind, caption, media_date, place, source_id, notes],
+            )?;
+            let media_id = tx.last_insert_rowid();
+            for person_id in &person_ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO media_person(media_id, person_id) VALUES (?1, ?2)",
+                    params![media_id, person_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(Media {
+                id: format!("M{media_id}"),
+                path: path.to_owned(),
+                kind: kind.to_owned(),
+                caption: caption.map(str::to_owned),
+                media_date: media_date.map(str::to_owned),
+                place: place.map(str::to_owned),
+                source_id: source_id.map(|id| format!("S{id}")),
+                notes: notes.map(str::to_owned),
+                people: people.to_vec(),
+            })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_media(
+        &mut self,
+        id: &str,
+        caption: Option<&str>,
+        media_date: Option<&str>,
+        place: Option<&str>,
+        source_id: Option<&str>,
+        notes: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let caption = clean_optional(caption);
+        let media_date = clean_optional(media_date);
+        let place = clean_optional(place);
+        let notes = clean_optional(notes);
+        let source_id = source_id.map(|id| parse_prefixed(id, 'S')).transpose()?;
+        self.edit("Update media", |store| {
+            let changed = store.connection.execute(
+                "UPDATE media SET caption=?1, media_date=?2, place=?3, source_id=?4, notes=?5 \
+                 WHERE id=?6",
+                params![
+                    caption,
+                    media_date,
+                    place,
+                    source_id,
+                    notes,
+                    parse_prefixed(id, 'M')?
+                ],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    /// Relocates a media record to a new file path, for when the original is
+    /// found to have moved. The old path is replaced, never kept alongside.
+    pub fn set_media_path(&mut self, id: &str, path: &str) -> rusqlite::Result<()> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "Media path cannot be empty".into(),
+            ));
+        }
+        self.edit("Relocate media file", |store| {
+            let changed = store.connection.execute(
+                "UPDATE media SET path=?1 WHERE id=?2",
+                params![path, parse_prefixed(id, 'M')?],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn link_media_person(&mut self, media_id: &str, person_id: &str) -> rusqlite::Result<()> {
+        let media_db_id = parse_prefixed(media_id, 'M')?;
+        let person_db_id = parse_prefixed(person_id, 'I')?;
+        self.edit("Link media to a person", |store| {
+            store.connection.execute(
+                "INSERT OR IGNORE INTO media_person(media_id, person_id) VALUES (?1, ?2)",
+                params![media_db_id, person_db_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn unlink_media_person(&mut self, media_id: &str, person_id: &str) -> rusqlite::Result<()> {
+        let media_db_id = parse_prefixed(media_id, 'M')?;
+        let person_db_id = parse_prefixed(person_id, 'I')?;
+        self.edit("Unlink media from a person", |store| {
+            let changed = store.connection.execute(
+                "DELETE FROM media_person WHERE media_id=?1 AND person_id=?2",
+                params![media_db_id, person_db_id],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn delete_media(&mut self, id: &str) -> rusqlite::Result<()> {
+        self.edit("Remove media", |store| {
+            let changed = store
+                .connection
+                .execute("DELETE FROM media WHERE id=?1", [parse_prefixed(id, 'M')?])?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
     }
 
     pub fn add_event(

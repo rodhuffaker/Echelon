@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 eframe = { version = "0.34.1", features = ["wgpu"] }
+egui_extras = { version = "0.34", features = ["all_loaders"] }
 rusqlite = { version = "0.40.2", features = ["bundled", "backup"] }
 unicode-normalization = "0.1"
 

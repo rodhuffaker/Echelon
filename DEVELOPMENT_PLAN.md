@@ -22,14 +22,16 @@ ancestor/descendant tree view, a sibling display that distinguishes full,
 half, and step relationships, a relationship-review screen for cycles,
 impossible dates, duplicate marriages, and contradictory links, reusable
 repository and collection records a source can link to, prioritized
-research tasks with a cross-tree research queue, GEDCOM import/export,
-undo/redo, backups, themes, and SVG tree export. The latest test run passed
-140 tests with 1 ignored.
+research tasks with a cross-tree research queue, media attachments (images,
+documents, audio, video) with thumbnails, a viewer, and missing-file
+detection, GEDCOM import/export, undo/redo, backups, themes, and SVG tree
+export. The latest test run passed 144 tests with 1 ignored.
 
 The main limitations are structural: facts and citations are still relatively
 simple, dates and places are mostly free text, GEDCOM support is a focused
-subset, and there are no media attachments, merge workflow, printable reports,
-or installable release packages yet.
+subset (it cannot carry media, research tasks, or several enriched source and
+relationship fields), and there are no merge workflow, printable reports, or
+installable release packages yet.
 
 ## Delivery principles
 
@@ -144,15 +146,17 @@ users can correct links without deleting either person or losing citations.
       found or accessed them.
 - [x] Add reusable research tasks with person, family, place, and source links,
       status, priority, due date, and completion notes.
-- [ ] Attach images, documents, audio, and video as managed media records with
+- [x] Attach images, documents, audio, and video as managed media records with
       captions, dates, people, places, and source links.
-- [ ] Provide thumbnails and a media viewer; warn before a linked file is
+- [x] Provide thumbnails and a media viewer; warn before a linked file is
       moved or becomes unavailable.
-- [ ] Add transcription and document notes, keeping the original file intact.
+- [x] Add transcription and document notes, keeping the original file intact.
 - [x] Add a research queue for unresolved questions and conflicting evidence.
 
 **Exit criteria:** a user can follow a task to a source and attached document,
 record what it proves, and mark the question resolved with a traceable history.
+
+**Milestone 4 complete.**
 
 ### Milestone 5 — Interchange, merge, and data stewardship
 
@@ -258,8 +262,18 @@ note; deleting a related person or source detaches the link rather than
 removing the item. GEDCOM has no concept of a research task, so none of this
 was ever exported and nothing new needed a guard.
 
-Remaining Milestone 4 items: media attachments with thumbnails, a viewer,
-and transcription/document notes.
+Milestone 4 is complete. `Media` (schema v21) manages images, documents,
+audio, and video by reference, from a new Media tab on the profile: a path,
+a kind, an optional caption, date, place, and source link, free-text notes
+(a transcription or description), and links to any number of people via a
+`media_person` join table. Echelon never copies, moves, or edits the
+original file; images get an inline thumbnail and a larger "View" preview
+(via `egui_extras`'s image loader), and a missing-file warning with a
+"Locate file…" picker appears whenever the path no longer resolves.
+Deleting a person or source detaches its link; deleting a media record
+never touches the file on disk. GEDCOM export stops whenever any media
+record exists, the same guard pattern used elsewhere, until an OBJE
+round-trip is built under Milestone 5.
 
 ## Scope boundary
 

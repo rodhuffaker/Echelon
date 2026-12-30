@@ -89,6 +89,12 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 "id",
             ),
             (
+                "media",
+                "id,path,kind,caption,media_date,place,source_id,notes",
+                "id",
+            ),
+            ("media_person", "media_id,person_id", "media_id,person_id"),
+            (
                 "fact",
                 "id,person_id,kind,value,date,place,note,status,date_qualifier",
                 "id",
@@ -151,7 +157,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 ("DELETE", insert("OLD"), delete("OLD")),
                 ("UPDATE", update("OLD", "NEW"), update("NEW", "OLD")),
             ] {
-                if trigger_version < 12 {
+                if trigger_version < 13 {
                     connection.execute_batch(&format!(
                         "DROP TRIGGER IF EXISTS _undo_{table}_{operation};"
                     ))?;
@@ -167,7 +173,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 ))?;
             }
         }
-        connection.execute("UPDATE _undo_meta SET trigger_version=12 WHERE id=1", [])?;
+        connection.execute("UPDATE _undo_meta SET trigger_version=13 WHERE id=1", [])?;
         connection.execute_batch("COMMIT;")
     })();
     if result.is_err() {
@@ -352,6 +358,23 @@ fn change_description(table: &str, operation: &str) -> String {
             }
             text
         }
+        "media" => {
+            let mut text = format!("'{verb} media: ' || COALESCE({row}.caption, {row}.path)");
+            if operation == "UPDATE" {
+                text.push_str(&differences(&[
+                    ("caption", "Caption"),
+                    ("media_date", "Date"),
+                    ("place", "Place"),
+                    ("source_id", "Source ID"),
+                    ("notes", "Notes"),
+                ]));
+            }
+            text
+        }
+        "media_person" => format!(
+            "'{verb} media link: ' || COALESCE((SELECT caption FROM media WHERE id={row}.media_id), 'a media record') || ' ↔ ' || {}",
+            person("person_id")
+        ),
         _ => unreachable!(),
     }
 }

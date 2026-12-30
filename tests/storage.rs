@@ -869,6 +869,97 @@ fn deleting_the_related_person_or_source_detaches_but_keeps_the_research_item() 
 }
 
 #[test]
+fn media_round_trips_with_people_and_a_source_and_detaches_on_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("media.ech")).unwrap();
+    let alex = store.add_person("Alex", None).unwrap();
+    let blair = store.add_person("Blair", None).unwrap();
+    let source = store.add_source("Family album", None).unwrap();
+
+    let photo = store
+        .add_media(
+            "/home/user/photos/alex-blair-1950.jpg",
+            "Image",
+            Some("Alex and Blair at the farm"),
+            Some("1950"),
+            Some("Family farm"),
+            Some(&source.id),
+            Some("Handwritten note on the back: 'summer 1950'"),
+            &[alex.id.clone(), blair.id.clone()],
+        )
+        .unwrap();
+    assert_eq!(photo.kind, "Image");
+    assert_eq!(photo.people.len(), 2);
+
+    let all = store.load_media().unwrap();
+    assert_eq!(all.len(), 1);
+    assert!(all[0].people.contains(&alex.id));
+    assert!(all[0].people.contains(&blair.id));
+    assert_eq!(all[0].source_id.as_deref(), Some(source.id.as_str()));
+
+    store
+        .update_media(
+            &photo.id,
+            Some("Alex and Blair, revised caption"),
+            Some("1950"),
+            Some("Family farm"),
+            Some(&source.id),
+            Some("Handwritten note on the back: 'summer 1950'"),
+        )
+        .unwrap();
+    let reloaded = store.load_media().unwrap();
+    assert_eq!(
+        reloaded[0].caption.as_deref(),
+        Some("Alex and Blair, revised caption")
+    );
+
+    // Unlinking one person keeps the other and the media itself.
+    store.unlink_media_person(&photo.id, &blair.id).unwrap();
+    let reloaded = store.load_media().unwrap();
+    assert_eq!(reloaded[0].people, vec![alex.id.clone()]);
+
+    // Deleting the source detaches it but keeps the media record.
+    store.delete_source(&source.id).unwrap();
+    let reloaded = store.load_media().unwrap();
+    assert_eq!(reloaded[0].source_id, None);
+    assert_eq!(reloaded[0].path, "/home/user/photos/alex-blair-1950.jpg");
+
+    // Deleting the linked person drops only the link, not the media.
+    store.delete_person(&alex.id).unwrap();
+    let reloaded = store.load_media().unwrap();
+    assert_eq!(reloaded.len(), 1);
+    assert!(reloaded[0].people.is_empty());
+
+    store.delete_media(&photo.id).unwrap();
+    assert!(store.load_media().unwrap().is_empty());
+}
+
+#[test]
+fn media_rejects_a_blank_path_and_an_unknown_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("media-blank.ech")).unwrap();
+    assert!(
+        store
+            .add_media("   ", "Image", None, None, None, None, None, &[])
+            .is_err()
+    );
+    assert!(
+        store
+            .add_media(
+                "/tmp/x.jpg",
+                "Spreadsheet",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[]
+            )
+            .is_err()
+    );
+}
+
+#[test]
 fn deleting_source_keeps_events_but_clears_citation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("src.ech");
@@ -1128,7 +1219,7 @@ fn stale_schema_version_with_new_columns_upgrades_without_losing_profile_data() 
     let version: i64 = raw
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 20);
+    assert_eq!(version, 21);
     store.undo().unwrap();
     assert!(store.load_research_items(&person.id).unwrap().is_empty());
 }
@@ -1189,7 +1280,7 @@ fn schema_v3_v7_and_v8_databases_upgrade_and_remain_reopenable() {
         let actual: i64 = raw
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(actual, 20);
+        assert_eq!(actual, 21);
     }
 }
 

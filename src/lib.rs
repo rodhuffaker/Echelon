@@ -82,7 +82,7 @@ pub struct Media {
     pub place: Option<String>,
     pub source_id: Option<String>,
     pub notes: Option<String>,
-    /// People this media shows or concerns, most recently linked first.
+    /// People this media shows or concerns.
     pub people: Vec<String>,
 }
 
