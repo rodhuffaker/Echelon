@@ -1,4 +1,6 @@
-use crate::{Event, Fact, FactCitation, Person, ResearchItem, Source, StructuredPlace};
+use crate::{
+    Event, Fact, FactCitation, Person, Relationship, ResearchItem, Source, StructuredPlace,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
@@ -53,7 +55,7 @@ impl Store {
         check.prepare("SELECT id, name, birth_place FROM person LIMIT 0")?;
         check.prepare("SELECT parent_id, child_id FROM parent_child LIMIT 0")?;
         let version: i64 = check.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 16 {
+        if version > 17 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
@@ -69,13 +71,13 @@ impl Store {
         }
         let connection = Connection::open(path)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 16 {
+        if version > 17 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
         }
         // Preserve the original file before any schema upgrade.
-        if version < 16 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
+        if version < 17 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
             crate::safety::create_backup(&connection, path)?;
         }
         connection.execute_batch(
@@ -370,6 +372,44 @@ impl Store {
                         CHECK (relationship_type IN ('Biological','Adoptive','Step','Foster','Guardian','Other'));",
                 )?;
                 connection.execute_batch("PRAGMA user_version = 16; COMMIT;")
+            })()
+            .or_else(|error| {
+                let _ = connection.execute_batch("ROLLBACK;");
+                Err(error)
+            })?;
+        }
+        if version < 17 {
+            (|| -> rusqlite::Result<()> {
+                connection.execute_batch("BEGIN IMMEDIATE;")?;
+                ensure_column(
+                    &connection,
+                    "parent_child",
+                    "date",
+                    "ALTER TABLE parent_child ADD COLUMN date TEXT;",
+                )?;
+                ensure_column(
+                    &connection,
+                    "parent_child",
+                    "place",
+                    "ALTER TABLE parent_child ADD COLUMN place TEXT;",
+                )?;
+                ensure_column(
+                    &connection,
+                    "parent_child",
+                    "note",
+                    "ALTER TABLE parent_child ADD COLUMN note TEXT;",
+                )?;
+                connection.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS parent_child_source (
+                        parent_id INTEGER NOT NULL,
+                        child_id INTEGER NOT NULL,
+                        source_id INTEGER NOT NULL REFERENCES source(id) ON DELETE CASCADE,
+                        detail TEXT,
+                        PRIMARY KEY (parent_id, child_id, source_id),
+                        FOREIGN KEY (parent_id, child_id) REFERENCES parent_child(parent_id, child_id) ON DELETE CASCADE
+                    );",
+                )?;
+                connection.execute_batch("PRAGMA user_version = 17; COMMIT;")
             })()
             .or_else(|error| {
                 let _ = connection.execute_batch("ROLLBACK;");
@@ -1263,6 +1303,109 @@ impl Store {
                 params![relationship_type, parse_id(parent)?, parse_id(child)?],
             )?;
             if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    /// Full detail on one parent/child link, including its citations.
+    pub fn relationship(&self, parent: &str, child: &str) -> rusqlite::Result<Relationship> {
+        let parent_id = parse_id(parent)?;
+        let child_id = parse_id(child)?;
+        let (relationship_type, date, place, note) = self.connection.query_row(
+            "SELECT relationship_type, date, place, note FROM parent_child WHERE parent_id = ?1 AND child_id = ?2",
+            params![parent_id, child_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )?;
+        let mut statement = self.connection.prepare(
+            "SELECT source_id, detail FROM parent_child_source WHERE parent_id = ?1 AND child_id = ?2 ORDER BY source_id",
+        )?;
+        let citations = statement
+            .query_map(params![parent_id, child_id], |row| {
+                Ok(FactCitation {
+                    source: format!("S{}", row.get::<_, i64>(0)?),
+                    detail: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Relationship {
+            parent: parent.to_owned(),
+            child: child.to_owned(),
+            relationship_type,
+            date,
+            place,
+            note,
+            citations,
+        })
+    }
+
+    pub fn update_relationship_details(
+        &mut self,
+        parent: &str,
+        child: &str,
+        date: Option<&str>,
+        place: Option<&str>,
+        note: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        self.edit("Edit relationship details", |store| {
+            let changed = store.connection.execute(
+                "UPDATE parent_child SET date = ?1, place = ?2, note = ?3 WHERE parent_id = ?4 AND child_id = ?5",
+                params![
+                    clean_optional(date),
+                    clean_optional(place),
+                    clean_optional(note),
+                    parse_id(parent)?,
+                    parse_id(child)?,
+                ],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn add_relationship_citation(
+        &mut self,
+        parent: &str,
+        child: &str,
+        source: &str,
+        detail: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        self.edit("Cite relationship", |store| {
+            store.connection.execute(
+                "INSERT INTO parent_child_source(parent_id, child_id, source_id, detail) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    parse_id(parent)?,
+                    parse_id(child)?,
+                    parse_prefixed(source, 'S')?,
+                    clean_optional(detail),
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn remove_relationship_citation(
+        &mut self,
+        parent: &str,
+        child: &str,
+        source: &str,
+    ) -> rusqlite::Result<()> {
+        self.edit("Remove relationship citation", |store| {
+            let removed = store.connection.execute(
+                "DELETE FROM parent_child_source WHERE parent_id=?1 AND child_id=?2 AND source_id=?3",
+                params![parse_id(parent)?, parse_id(child)?, parse_prefixed(source, 'S')?],
+            )?;
+            if removed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
             Ok(())

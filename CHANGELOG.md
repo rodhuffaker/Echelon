@@ -10,6 +10,11 @@
   `fact_place` table creation is likewise idempotent.
 
 ### Added
+- Parent/child links carry a date, place, note, and multiple source
+  citations, editable from the Family tab alongside the relationship type,
+  mirroring the Facts tab's citation workflow. Schema v17 adds the fields
+  and a `parent_child_source` citation table; a citation cascades away if
+  its source or its relationship link is removed, and both are undoable.
 - Parent/child links carry a relationship type (Biological, Adoptive, Step,
   Foster, Guardian, or Other), editable from the Family tab's Parents and
   Children lists; non-Biological types show beside the link. Existing links

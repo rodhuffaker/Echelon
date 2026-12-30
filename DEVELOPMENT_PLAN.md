@@ -116,7 +116,7 @@ fact and enriched-source round-tripping remain scheduled for Milestone 5.
 
 - [x] Add relationship types for biological, adoptive, step, foster, guardian,
       and other parent-child relationships.
-- [ ] Record relationship dates, places, notes, and citations.
+- [x] Record relationship dates, places, notes, and citations.
 - [ ] Support partnerships beyond a single spouse label, including civil,
       religious, informal, and unknown-status unions with dates and evidence.
 - [ ] Display half-siblings, step-relatives, multiple parents, and multiple
@@ -213,10 +213,13 @@ to Biological automatically. GEDCOM import/export does not yet read or write
 this field (GEDCOM's PEDI tag is the natural fit for it); until that
 round-trip is built under Milestone 5, export stops whenever a non-Biological
 relationship type is present, the same guard already used for facts and
-enriched source metadata. Remaining Milestone 3 items: relationship
-dates/places/notes/citations, partnership types beyond a single spouse label,
-display rules for half-siblings and multiple partnerships, and a relationship
-validation/review screen.
+enriched source metadata. Relationship date, place, and note (schema v17) and
+multiple source citations per relationship are also editable from the Family
+tab, mirroring the Facts tab's citation workflow; citations cascade-delete
+with their source or their relationship link. Remaining Milestone 3 items:
+partnership types beyond a single spouse label, display rules for
+half-siblings and multiple partnerships, and a relationship validation/review
+screen.
 
 ## Scope boundary
 

@@ -365,6 +365,83 @@ fn relationship_type_defaults_round_trips_and_rejects_values_outside_the_fixed_s
 }
 
 #[test]
+fn relationship_details_and_citations_round_trip_and_cascade_on_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("relationship-details.ech")).unwrap();
+    let parent = store.add_person("Parent", None).unwrap();
+    let child = store.add_person("Child", None).unwrap();
+    store.add_parent(&parent.id, &child.id).unwrap();
+
+    let relationship = store.relationship(&parent.id, &child.id).unwrap();
+    assert_eq!(relationship.relationship_type, "Biological");
+    assert_eq!(relationship.date, None);
+    assert_eq!(relationship.place, None);
+    assert_eq!(relationship.note, None);
+    assert!(relationship.citations.is_empty());
+
+    store
+        .update_relationship_details(
+            &parent.id,
+            &child.id,
+            Some("3 MAY 1920"),
+            Some("Phoenix, Arizona"),
+            Some("Hospital birth record on file"),
+        )
+        .unwrap();
+    let relationship = store.relationship(&parent.id, &child.id).unwrap();
+    assert_eq!(relationship.date.as_deref(), Some("3 MAY 1920"));
+    assert_eq!(relationship.place.as_deref(), Some("Phoenix, Arizona"));
+    assert_eq!(
+        relationship.note.as_deref(),
+        Some("Hospital birth record on file")
+    );
+
+    // Blank input clears a previously recorded field.
+    store
+        .update_relationship_details(&parent.id, &child.id, Some("  "), None, None)
+        .unwrap();
+    let relationship = store.relationship(&parent.id, &child.id).unwrap();
+    assert_eq!(relationship.date, None);
+
+    let birth_record = store
+        .add_source("Birth certificate", Some("County archive"))
+        .unwrap();
+    let hospital_record = store.add_source("Hospital register", None).unwrap();
+    store
+        .add_relationship_citation(&parent.id, &child.id, &birth_record.id, Some("Page 4"))
+        .unwrap();
+    store
+        .add_relationship_citation(&parent.id, &child.id, &hospital_record.id, None)
+        .unwrap();
+    let relationship = store.relationship(&parent.id, &child.id).unwrap();
+    assert_eq!(relationship.citations.len(), 2);
+    assert_eq!(relationship.citations[0].source, birth_record.id);
+    assert_eq!(relationship.citations[0].detail.as_deref(), Some("Page 4"));
+
+    store
+        .remove_relationship_citation(&parent.id, &child.id, &birth_record.id)
+        .unwrap();
+    let relationship = store.relationship(&parent.id, &child.id).unwrap();
+    assert_eq!(relationship.citations.len(), 1);
+    assert_eq!(relationship.citations[0].source, hospital_record.id);
+
+    // Deleting a cited source cascades to its relationship citations.
+    store.delete_source(&hospital_record.id).unwrap();
+    assert!(
+        store
+            .relationship(&parent.id, &child.id)
+            .unwrap()
+            .citations
+            .is_empty()
+    );
+
+    // Unlinking the parent cascades to the (now empty) citation rows and the
+    // link itself; reopening the database still has no row to query.
+    store.remove_parent(&parent.id, &child.id).unwrap();
+    assert!(store.relationship(&parent.id, &child.id).is_err());
+}
+
+#[test]
 fn missing_people_cannot_be_linked() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("origin.db")).unwrap();
@@ -762,7 +839,7 @@ fn stale_schema_version_with_new_columns_upgrades_without_losing_profile_data() 
     let version: i64 = raw
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 16);
+    assert_eq!(version, 17);
     store.undo().unwrap();
     assert!(store.load_research_items(&person.id).unwrap().is_empty());
 }
@@ -823,7 +900,7 @@ fn schema_v3_v7_and_v8_databases_upgrade_and_remain_reopenable() {
         let actual: i64 = raw
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(actual, 16);
+        assert_eq!(actual, 17);
     }
 }
 

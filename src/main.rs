@@ -51,6 +51,13 @@ struct EchelonApp {
     new_parent_relationship_type: String,
     editing_relationship: Option<(String, String)>,
     editing_relationship_type: String,
+    editing_relationship_date: String,
+    editing_relationship_place: String,
+    editing_relationship_note: String,
+    relationship_citing: Option<(String, String)>,
+    relationship_source: Option<String>,
+    relationship_source_query: String,
+    relationship_citation_detail: String,
     edit_name: String,
     edit_place: String,
     edit_sex: String,
@@ -228,6 +235,13 @@ impl EchelonApp {
             new_parent_relationship_type: "Biological".into(),
             editing_relationship: None,
             editing_relationship_type: "Biological".into(),
+            editing_relationship_date: String::new(),
+            editing_relationship_place: String::new(),
+            editing_relationship_note: String::new(),
+            relationship_citing: None,
+            relationship_source: None,
+            relationship_source_query: String::new(),
+            relationship_citation_detail: String::new(),
             edit_name: String::new(),
             edit_place: String::new(),
             edit_sex: String::new(),
@@ -1874,9 +1888,16 @@ impl EchelonApp {
         if self.store.is_some() {
             let parent_ids = self.cached_parents(&person.id);
             let child_ids = self.cached_children(&person.id);
+            let sources = self
+                .store
+                .as_ref()
+                .map(|store| store.load_sources().unwrap_or_default())
+                .unwrap_or_default();
             let mut link_request = None;
             let mut unlink_action = None;
             let mut save_relationship = None;
+            let mut cite_relationship = None;
+            let mut remove_relationship_citation = None;
             card_frame(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.heading("Family");
@@ -1892,11 +1913,15 @@ impl EchelonApp {
                                 } else {
                                     (person.id.clone(), id.clone())
                                 };
-                                let kind = self
+                                let relationship = self
                                     .store
                                     .as_ref()
-                                    .and_then(|store| store.relationship_type(&pair.0, &pair.1).ok())
+                                    .and_then(|store| store.relationship(&pair.0, &pair.1).ok());
+                                let kind = relationship
+                                    .as_ref()
+                                    .map(|r| r.relationship_type.clone())
                                     .unwrap_or_else(|| "Biological".to_owned());
+                                let editing = self.editing_relationship.as_ref() == Some(&pair);
                                 ui.horizontal(|ui| {
                                     if ui.link(format!("{} · {}", relative.name, id)).clicked() {
                                         navigate = Some(id.clone());
@@ -1904,29 +1929,138 @@ impl EchelonApp {
                                     if kind != "Biological" {
                                         ui.small(format!("({kind})"));
                                     }
-                                    if ui.small_button("Edit type").clicked() {
+                                    if ui.small_button("Edit relationship").clicked() {
                                         self.editing_relationship = Some(pair.clone());
                                         self.editing_relationship_type = kind.clone();
+                                        self.editing_relationship_date = relationship
+                                            .as_ref()
+                                            .and_then(|r| r.date.clone())
+                                            .unwrap_or_default();
+                                        self.editing_relationship_place = relationship
+                                            .as_ref()
+                                            .and_then(|r| r.place.clone())
+                                            .unwrap_or_default();
+                                        self.editing_relationship_note = relationship
+                                            .as_ref()
+                                            .and_then(|r| r.note.clone())
+                                            .unwrap_or_default();
                                     }
                                     if ui.small_button("Unlink…").clicked() {
                                         self.pending_unlink = Some(pair.clone());
                                     }
                                 });
-                                if self.editing_relationship.as_ref() == Some(&pair) {
-                                    ui.horizontal(|ui| {
-                                        relationship_type_picker(
-                                            ui,
-                                            ("edit_relationship_type", &pair),
-                                            &mut self.editing_relationship_type,
+                                if !editing {
+                                    if let Some(relationship) = &relationship {
+                                        let mut parts = Vec::new();
+                                        if let Some(date) = relationship.date.as_deref() {
+                                            parts.push(date.to_owned());
+                                        }
+                                        if let Some(place) = relationship.place.as_deref() {
+                                            parts.push(place.to_owned());
+                                        }
+                                        if !parts.is_empty() {
+                                            ui.small(parts.join(" · "));
+                                        }
+                                        if let Some(note) = relationship.note.as_deref() {
+                                            ui.small(note);
+                                        }
+                                    }
+                                }
+                                if editing {
+                                    relationship_type_picker(
+                                        ui,
+                                        ("edit_relationship_type", &pair),
+                                        &mut self.editing_relationship_type,
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.editing_relationship_date,
+                                            )
+                                            .hint_text("Date as recorded")
+                                            .desired_width(130.0),
                                         );
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.editing_relationship_place,
+                                            )
+                                            .hint_text("Place as recorded")
+                                            .desired_width(170.0),
+                                        );
+                                    });
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.editing_relationship_note,
+                                        )
+                                        .hint_text("Notes"),
+                                    );
+                                    ui.horizontal(|ui| {
                                         if ui.small_button("Save").clicked() {
-                                            save_relationship = Some((
-                                                pair.clone(),
-                                                self.editing_relationship_type.clone(),
-                                            ));
+                                            save_relationship = Some(pair.clone());
                                         }
                                         if ui.small_button("Cancel").clicked() {
                                             self.editing_relationship = None;
+                                        }
+                                    });
+                                }
+                                if let Some(relationship) = &relationship {
+                                    if relationship.citations.is_empty() {
+                                        ui.small("No sources cited yet.");
+                                    } else {
+                                        for citation in &relationship.citations {
+                                            let title = sources
+                                                .iter()
+                                                .find(|source| source.id == citation.source)
+                                                .map(|source| source.title.as_str())
+                                                .unwrap_or(citation.source.as_str());
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.small(format!("Source: {title}"));
+                                                if let Some(detail) = &citation.detail {
+                                                    ui.small(detail);
+                                                }
+                                                if ui.small_button("Remove citation").clicked() {
+                                                    remove_relationship_citation = Some((
+                                                        pair.clone(),
+                                                        citation.source.clone(),
+                                                    ));
+                                                }
+                                            });
+                                        }
+                                    }
+                                    if ui.small_button("Add citation").clicked() {
+                                        self.relationship_citing = Some(pair.clone());
+                                        self.relationship_source = None;
+                                        self.relationship_source_query.clear();
+                                        self.relationship_citation_detail.clear();
+                                    }
+                                }
+                                if self.relationship_citing.as_ref() == Some(&pair) {
+                                    ui.horizontal_wrapped(|ui| {
+                                        source_picker(
+                                            ui,
+                                            ("relationship_source", &pair),
+                                            &sources,
+                                            &mut self.relationship_source,
+                                            &mut self.relationship_source_query,
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.relationship_citation_detail,
+                                            )
+                                            .hint_text("Page or citation detail")
+                                            .desired_width(180.0),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                self.relationship_source.is_some(),
+                                                egui::Button::new("Cite source"),
+                                            )
+                                            .clicked()
+                                        {
+                                            cite_relationship = Some(pair.clone());
+                                        }
+                                        if ui.small_button("Cancel").clicked() {
+                                            self.relationship_citing = None;
                                         }
                                     });
                                 }
@@ -1980,14 +2114,54 @@ impl EchelonApp {
             if let Some(parent) = link_request {
                 self.link_parent(&parent);
             }
-            if let Some(((parent_id, child_id), kind)) = save_relationship {
+            if let Some((parent_id, child_id)) = save_relationship {
                 if let Some(store) = self.store.as_mut() {
-                    match store.set_relationship_type(&parent_id, &child_id, &kind) {
+                    let saved = store
+                        .set_relationship_type(
+                            &parent_id,
+                            &child_id,
+                            &self.editing_relationship_type,
+                        )
+                        .and_then(|()| {
+                            store.update_relationship_details(
+                                &parent_id,
+                                &child_id,
+                                Some(&self.editing_relationship_date),
+                                Some(&self.editing_relationship_place),
+                                Some(&self.editing_relationship_note),
+                            )
+                        });
+                    match saved {
                         Ok(()) => {
                             self.editing_relationship = None;
-                            self.notice = "Relationship type updated.".into();
+                            self.notice = "Relationship updated.".into();
                         }
-                        Err(error) => self.notice = format!("Relationship type not saved: {error}"),
+                        Err(error) => self.notice = format!("Relationship not saved: {error}"),
+                    }
+                }
+            }
+            if let Some((parent_id, child_id)) = cite_relationship {
+                if let Some(store) = self.store.as_mut() {
+                    let detail = clean_fact_text(&self.relationship_citation_detail);
+                    match store.add_relationship_citation(
+                        &parent_id,
+                        &child_id,
+                        self.relationship_source.as_deref().unwrap_or_default(),
+                        detail.as_deref(),
+                    ) {
+                        Ok(()) => {
+                            self.relationship_citing = None;
+                            self.notice = "Citation added.".into();
+                        }
+                        Err(error) => self.notice = format!("Citation not added: {error}"),
+                    }
+                }
+            }
+            if let Some(((parent_id, child_id), source)) = remove_relationship_citation {
+                if let Some(store) = self.store.as_mut() {
+                    match store.remove_relationship_citation(&parent_id, &child_id, &source) {
+                        Ok(()) => self.notice = "Citation removed.".into(),
+                        Err(error) => self.notice = format!("Citation not removed: {error}"),
                     }
                 }
             }
@@ -6384,7 +6558,7 @@ mod tests {
         let text = frame(&ctx, &mut app, vec![]);
         assert!(text.iter().any(|(label, _)| label == "(Adoptive)"));
 
-        click(&ctx, &mut app, find(&text, "Edit type"));
+        click(&ctx, &mut app, find(&text, "Edit relationship"));
         assert_eq!(
             app.editing_relationship,
             Some((parent_id.clone(), child_id.clone()))
@@ -6404,6 +6578,149 @@ mod tests {
         assert!(app.editing_relationship.is_none());
         let text = frame(&ctx, &mut app, vec![]);
         assert!(text.iter().any(|(label, _)| label == "(Guardian)"));
+    }
+
+    #[test]
+    fn family_tab_records_relationship_details_and_a_citation() {
+        fn labels(shape: &egui::epaint::Shape, output: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => output.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        labels(shape, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn frame(
+            ctx: &egui::Context,
+            app: &mut EchelonApp,
+            events: Vec<egui::Event>,
+        ) -> Vec<(String, egui::Pos2)> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 2200.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_app(ui),
+            );
+            let mut text = Vec::new();
+            for shape in &output.shapes {
+                labels(&shape.shape, &mut text);
+            }
+            text
+        }
+        fn click(ctx: &egui::Context, app: &mut EchelonApp, pos: egui::Pos2) {
+            for pressed in [true, false] {
+                frame(
+                    ctx,
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        }
+        fn find(text: &[(String, egui::Pos2)], label: &str) -> egui::Pos2 {
+            text.iter()
+                .find(|(found, _)| found == label)
+                .unwrap_or_else(|| panic!("label {label:?} not found in {text:?}"))
+                .1
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("family-details-ui.ech"));
+        app.new_name = "Birth Parent".into();
+        app.save_person();
+        let parent_id = app.selected_id.clone().unwrap();
+        app.new_name = "Child Person".into();
+        app.save_person();
+        let child_id = app.selected_id.clone().unwrap();
+        app.store
+            .as_mut()
+            .unwrap()
+            .add_parent(&parent_id, &child_id)
+            .unwrap();
+        app.links.push((parent_id.clone(), child_id.clone()));
+        let source = app
+            .store
+            .as_mut()
+            .unwrap()
+            .add_source("Adoption decree", Some("County court"))
+            .unwrap();
+        app.profile_tab = ProfileTab::Family;
+
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Palette::default_theme());
+        let text = frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, find(&text, "Edit relationship"));
+        app.editing_relationship_date = "5 JUN 1930".into();
+        app.editing_relationship_place = "Topeka, Kansas".into();
+        app.editing_relationship_note = "Finalized adoption".into();
+        let text = frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, find(&text, "Save"));
+
+        let relationship = app
+            .store
+            .as_ref()
+            .unwrap()
+            .relationship(&parent_id, &child_id)
+            .unwrap();
+        assert_eq!(relationship.date.as_deref(), Some("5 JUN 1930"));
+        assert_eq!(relationship.place.as_deref(), Some("Topeka, Kansas"));
+        assert_eq!(relationship.note.as_deref(), Some("Finalized adoption"));
+        let text = frame(&ctx, &mut app, vec![]);
+        assert!(
+            text.iter()
+                .any(|(label, _)| label == "5 JUN 1930 · Topeka, Kansas")
+        );
+        assert!(text.iter().any(|(label, _)| label == "Finalized adoption"));
+
+        click(&ctx, &mut app, find(&text, "Add citation"));
+        app.relationship_source = Some(source.id.clone());
+        app.relationship_citation_detail = "Page 9".into();
+        let text = frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, find(&text, "Cite source"));
+
+        let relationship = app
+            .store
+            .as_ref()
+            .unwrap()
+            .relationship(&parent_id, &child_id)
+            .unwrap();
+        assert_eq!(relationship.citations.len(), 1);
+        assert_eq!(relationship.citations[0].source, source.id);
+        let text = frame(&ctx, &mut app, vec![]);
+        assert!(
+            text.iter()
+                .any(|(label, _)| label.contains("Adoption decree"))
+        );
+        assert!(text.iter().any(|(label, _)| label == "Page 9"));
+
+        click(&ctx, &mut app, find(&text, "Remove citation"));
+        assert!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .relationship(&parent_id, &child_id)
+                .unwrap()
+                .citations
+                .is_empty()
+        );
     }
 
     #[test]

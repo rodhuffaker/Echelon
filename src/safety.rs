@@ -67,7 +67,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
             ),
             (
                 "parent_child",
-                "parent_id,child_id,relationship_type",
+                "parent_id,child_id,relationship_type,date,place,note",
                 "parent_id,child_id",
             ),
             ("alias", "person_id,value", "person_id,value"),
@@ -96,6 +96,11 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 "fact_place",
                 "fact_id,locality,region,country,latitude,longitude",
                 "fact_id",
+            ),
+            (
+                "parent_child_source",
+                "parent_id,child_id,source_id,detail",
+                "parent_id,child_id,source_id",
             ),
         ] {
             let value = |row: &str, column: &str| {
@@ -140,7 +145,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 ("DELETE", insert("OLD"), delete("OLD")),
                 ("UPDATE", update("OLD", "NEW"), update("NEW", "OLD")),
             ] {
-                if trigger_version < 8 {
+                if trigger_version < 9 {
                     connection.execute_batch(&format!(
                         "DROP TRIGGER IF EXISTS _undo_{table}_{operation};"
                     ))?;
@@ -156,7 +161,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 ))?;
             }
         }
-        connection.execute("UPDATE _undo_meta SET trigger_version=8 WHERE id=1", [])?;
+        connection.execute("UPDATE _undo_meta SET trigger_version=9 WHERE id=1", [])?;
         connection.execute_batch("COMMIT;")
     })();
     if result.is_err() {
@@ -206,7 +211,12 @@ fn change_description(table: &str, operation: &str) -> String {
                 person("child_id")
             );
             if operation == "UPDATE" {
-                text.push_str(&differences(&[("relationship_type", "Relationship type")]));
+                text.push_str(&differences(&[
+                    ("relationship_type", "Relationship type"),
+                    ("date", "Date"),
+                    ("place", "Place"),
+                    ("note", "Note"),
+                ]));
             }
             text
         }
@@ -278,6 +288,11 @@ fn change_description(table: &str, operation: &str) -> String {
         }
         "fact_source" => format!(
             "'{verb} fact citation: ' || COALESCE((SELECT title FROM source WHERE id={row}.source_id), 'S' || {row}.source_id) || ' on ' || COALESCE((SELECT kind FROM fact WHERE id={row}.fact_id), 'fact')"
+        ),
+        "parent_child_source" => format!(
+            "'{verb} relationship citation: ' || COALESCE((SELECT title FROM source WHERE id={row}.source_id), 'S' || {row}.source_id) || ' for ' || {} || ' → ' || {}",
+            person("parent_id"),
+            person("child_id")
         ),
         "fact_place" => {
             let mut text = format!(

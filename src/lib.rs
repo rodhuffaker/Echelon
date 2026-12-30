@@ -92,6 +92,20 @@ pub struct FactCitation {
     pub detail: Option<String>,
 }
 
+/// Full detail on one parent/child link, beyond the bare `(parent, child)`
+/// pair used for tree layout and search.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Relationship {
+    pub parent: String,
+    pub child: String,
+    /// Biological, Adoptive, Step, Foster, Guardian, or Other.
+    pub relationship_type: String,
+    pub date: Option<String>,
+    pub place: Option<String>,
+    pub note: Option<String>,
+    pub citations: Vec<FactCitation>,
+}
+
 #[derive(Debug)]
 pub struct SearchResult<'a> {
     pub person: &'a Person,
