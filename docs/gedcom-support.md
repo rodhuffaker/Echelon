@@ -1,9 +1,10 @@
 # GEDCOM 5.5.1 support
 
-Echelon supports a practical subset of GEDCOM 5.5.1. Import ignores records
-and tags outside this table. Export is deliberately stopped when the database
-contains records that the current writer cannot preserve; see the export
-limits below.
+Echelon supports a practical subset of GEDCOM 5.5.1. Unknown top-level
+records are retained as opaque text blocks for later export. Unknown
+subordinate tags inside supported records are ignored. Export is stopped when
+the database contains a record shape that the writer cannot preserve; see the export limits
+below.
 
 ## Supported tags
 
@@ -16,17 +17,22 @@ limits below.
 | Family links | `FAM`, `HUSB`, `WIFE`, `CHIL`, `FAMC`, `FAMS` | `FAM`, `HUSB`, `WIFE`, `CHIL`, `FAMC`, `FAMS` | Families are reconstructed from parent-child links. Export has two parent slots per family record. |
 | Parent-child type | `PEDI` under `FAMC` | `PEDI` under `FAMC` | Adoptive and foster use standard values. Step, guardian, and other use stable lowercase values because GEDCOM 5.5.1 has no standard values for them. Biological is the default and is omitted. |
 | Partnerships | `MARR`, `DATE`, `PLAC`, `TYPE`, `SOUR` | `MARR`, `DATE`, `PLAC`, `TYPE`, `SOUR` | Marriage, civil union, religious union, informal, and unknown types are represented. Unknown imported type labels normalize to Unknown. |
-| Sources | `SOUR`, `TITL`, `TEXT`, `NOTE` | `SOUR`, `TITL`, `TEXT` | Source records and citations on supported events are included. `NOTE` can supply source detail on import. |
+| Facts | `FACT`, `TYPE`, `DATE`, `PLAC`, `NOTE`, `SOUR`, `PAGE`, `_STATUS`, `_LOCALITY`, `_REGION`, `_COUNTRY`, `_LATITUDE`, `_LONGITUDE`; common attributes such as `OCCU`, `RELI`, `EDUC` | `FACT`, `TYPE`, `DATE`, `PLAC`, `NOTE`, `SOUR`, `PAGE`, Echelon extension tags | Fact kind, claim, date/place, note, status, structured place, and citations round-trip. |
+| Person notes | `NOTE` | `NOTE` | Notes are free text; line continuation records are not interpreted. |
+| Sources | `SOUR`, `TITL`, `TEXT`, `NOTE`, `AUTH`, `PUBL`, Echelon extension tags | `SOUR`, `TITL`, `TEXT`, `AUTH`, `PUBL`, Echelon extension tags | Source type, creator, publication, repository wording, date, transcription, research notes, and quality are preserved. Source-level `NOTE` can supply detail on import. |
+| Repositories and collections | `REPO`, `NAME`, `ADDR`, `CONT`, `WWW`, `PHON`, `NOTE`, source `REPO`/`CALN`/`_DESC`/`_COLLECTION`, `_COLL` | `REPO`, `NAME`, `ADDR`, `WWW`, `PHON`, `NOTE`, source `REPO`/`CALN`/`_DESC`/`_COLLECTION`, `_COLL` | Reusable collection records use Echelon's `_COLL`; a source's collection is also represented as `CALN` and references the collection record. Repository contact/address are emitted as simple text fields. |
+| Media | `OBJE`, `FILE`, `FORM`, `TITL`, `_KIND`, `_DATE`, `_PLAC`, `_SOUR`, `_NOTE` | `OBJE`, `FILE`, `FORM`, `TITL`, Echelon extension tags | Media paths are references; files are not copied. Person links use `INDI` → `OBJE @xref@`. Missing kind values are inferred from the file extension, defaulting to Document. |
+| Unsupported top-level records | Any unrecognized level-0 record and its subordinate lines | Preserved text block, emitted before `TRLR` | Records are stored with the database and included in export. Echelon does not remap cross-references inside these blocks to IDs assigned during import; links to imported people or records may need review. |
 
 ## Current export limits
 
-Export stops before writing when the database contains facts and their
-citations, enriched source metadata, media records, or parent-child links
-whose relationship types disagree between parents in the same family. These
-records do not yet have a complete round-trip representation in the writer.
-The database is unchanged when export is stopped.
+Export stops before writing when parent-child relationship types disagree
+between parents in the same family, because GEDCOM has one `PEDI` value per
+child/family. This is the only currently guarded Echelon data shape in the
+covered subset. The database is unchanged when export is stopped.
 
-Other app data, including private notes, research tasks, structured places,
-repositories and collections, and unsupported GEDCOM records or subordinate
-tags, is not part of this subset. Import does not currently report each
-ignored tag, so retain the original GEDCOM file when those records matter.
+Research tasks and unrecognized subordinate tags inside supported records are
+not retained. The import notice reports how many unsupported top-level records
+were preserved and warns that subordinate tags are ignored and opaque-record
+cross-references may need review. Keep the original GEDCOM file when those
+details matter.

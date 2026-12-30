@@ -1,6 +1,7 @@
 //! Minimal GEDCOM 5.5.1 reader: enough to import people and parent/child
 //! links, life events, and sources into an Echelon database. This is not a full
-//! GEDCOM implementation; unsupported record types and tags are ignored.
+//! GEDCOM implementation; unsupported top-level records are retained as opaque
+//! text, while unknown subordinate tags on supported records are not retained.
 
 /// A person parsed from an INDI record, keyed by its GEDCOM cross-reference id.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -30,7 +31,12 @@ pub struct GedcomTree {
     pub marriages: Vec<GedcomMarriage>,
     pub events: Vec<GedcomEvent>,
     pub sources: Vec<GedcomSource>,
+    pub repositories: Vec<GedcomRepository>,
+    pub collections: Vec<GedcomCollection>,
+    pub media: Vec<GedcomMedia>,
     pub facts: Vec<GedcomFact>,
+    /// Unsupported top-level records preserved as GEDCOM text blocks.
+    pub opaque_records: Vec<String>,
 }
 
 /// A generic claim parsed from a GEDCOM individual attribute (OCCU, RELI,
@@ -71,6 +77,49 @@ pub struct GedcomSource {
     pub xref: String,
     pub title: String,
     pub detail: Option<String>,
+    pub source_type: Option<String>,
+    pub creator: Option<String>,
+    pub publication: Option<String>,
+    pub repository: Option<String>,
+    pub source_date: Option<String>,
+    pub transcription: Option<String>,
+    pub research_notes: Option<String>,
+    pub quality: Option<String>,
+    pub repository_xref: Option<String>,
+    pub collection_name: Option<String>,
+    pub collection_description: Option<String>,
+    pub collection_xref: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GedcomRepository {
+    pub xref: String,
+    pub name: String,
+    pub address: Option<String>,
+    pub url: Option<String>,
+    pub contact: Option<String>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GedcomCollection {
+    pub xref: String,
+    pub repository_xref: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GedcomMedia {
+    pub xref: String,
+    pub path: String,
+    pub kind: Option<String>,
+    pub caption: Option<String>,
+    pub date: Option<String>,
+    pub place: Option<String>,
+    pub source_xref: Option<String>,
+    pub notes: Option<String>,
+    pub people: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -514,12 +563,61 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
         return Err(GedcomError::NoPeople);
     }
     let mut sources: Vec<GedcomSource> = Vec::new();
+    let mut repositories: Vec<GedcomRepository> = Vec::new();
+    let mut collections: Vec<GedcomCollection> = Vec::new();
+    let mut media: Vec<GedcomMedia> = Vec::new();
     let mut source_index = None;
+    let mut repository_index = None;
+    let mut collection_index = None;
+    let mut media_index = None;
+    let mut current_person_xref: Option<String> = None;
     for raw in text.lines() {
         let Some(line) = parse_line(raw) else {
             continue;
         };
         if line.level == 0 {
+            current_person_xref = if line.tag == "INDI" {
+                line.xref.map(str::to_owned)
+            } else {
+                None
+            };
+            repository_index = if line.tag == "REPO" {
+                line.xref.map(|xref| {
+                    repositories.push(GedcomRepository {
+                        xref: xref.to_owned(),
+                        ..Default::default()
+                    });
+                    repositories.len() - 1
+                })
+            } else {
+                None
+            };
+            collection_index = if line.tag == "_COLL" {
+                line.xref.map(|xref| {
+                    collections.push(GedcomCollection {
+                        xref: xref.to_owned(),
+                        ..Default::default()
+                    });
+                    collections.len() - 1
+                })
+            } else {
+                None
+            };
+            media_index = if line.tag == "OBJE" {
+                line.xref.map(|xref| {
+                    if let Some(index) = media.iter().position(|item| item.xref == xref) {
+                        index
+                    } else {
+                        media.push(GedcomMedia {
+                            xref: xref.to_owned(),
+                            ..Default::default()
+                        });
+                        media.len() - 1
+                    }
+                })
+            } else {
+                None
+            };
             source_index = if line.tag == "SOUR" {
                 line.xref.map(|xref| {
                     sources.push(GedcomSource {
@@ -535,9 +633,98 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
             match (line.level, line.tag) {
                 (1, "TITL") => sources[index].title = line.value.unwrap_or_default().to_owned(),
                 (1, "TEXT") => sources[index].detail = line.value.map(str::to_owned),
+                (1, "AUTH") => sources[index].creator = line.value.map(str::to_owned),
+                (1, "PUBL") => sources[index].publication = line.value.map(str::to_owned),
+                (1, "_TYPE") => sources[index].source_type = line.value.map(str::to_owned),
+                (1, "_REPOSITORY") => sources[index].repository = line.value.map(str::to_owned),
+                (1, "_DATE") => sources[index].source_date = line.value.map(str::to_owned),
+                (1, "_TRANS") => sources[index].transcription = line.value.map(str::to_owned),
+                (1, "_NOTES") => sources[index].research_notes = line.value.map(str::to_owned),
+                (1, "_QUALITY") => sources[index].quality = line.value.map(str::to_owned),
+                (1, "REPO") => {
+                    sources[index].repository_xref = line
+                        .xref
+                        .map(str::to_owned)
+                        .or_else(|| line.value.map(|v| v.trim_matches('@').to_owned()))
+                }
+                (2, "CALN") => sources[index].collection_name = line.value.map(str::to_owned),
+                (3, "_DESC") => {
+                    sources[index].collection_description = line.value.map(str::to_owned)
+                }
+                (3, "_COLLECTION") => {
+                    sources[index].collection_xref = line
+                        .xref
+                        .map(str::to_owned)
+                        .or_else(|| line.value.map(|v| v.trim_matches('@').to_owned()))
+                }
                 (1, "NOTE") if sources[index].detail.is_none() => {
                     sources[index].detail = line.value.map(str::to_owned)
                 }
+                _ => {}
+            }
+        } else if let Some(index) = repository_index {
+            match (line.level, line.tag) {
+                (1, "NAME") => repositories[index].name = line.value.unwrap_or_default().to_owned(),
+                (1, "WWW") => repositories[index].url = line.value.map(str::to_owned),
+                (1, "PHON") => repositories[index].contact = line.value.map(str::to_owned),
+                (1, "NOTE") => repositories[index].notes = line.value.map(str::to_owned),
+                (1, "ADDR") | (2, "CONT") => {
+                    let value = line.value.unwrap_or_default();
+                    repositories[index].address = Some(match repositories[index].address.take() {
+                        Some(old) => format!("{old}\n{value}"),
+                        None => value.to_owned(),
+                    });
+                }
+                _ => {}
+            }
+        } else if let Some(index) = collection_index {
+            match (line.level, line.tag) {
+                (1, "NAME") => collections[index].name = line.value.unwrap_or_default().to_owned(),
+                (1, "_DESC") => collections[index].description = line.value.map(str::to_owned),
+                (1, "REPO") => {
+                    collections[index].repository_xref = line
+                        .xref
+                        .map(str::to_owned)
+                        .or_else(|| line.value.map(|v| v.trim_matches('@').to_owned()))
+                }
+                _ => {}
+            }
+        } else if line.level == 1 && line.tag == "OBJE" {
+            let xref = line
+                .xref
+                .map(str::to_owned)
+                .or_else(|| line.value.map(|v| v.trim_matches('@').to_owned()));
+            if let (Some(person), Some(xref)) = (current_person_xref.as_deref(), xref) {
+                if let Some(item) = media.iter_mut().find(|item| item.xref == xref) {
+                    if !item.people.iter().any(|existing| existing == person) {
+                        item.people.push(person.to_owned());
+                    }
+                } else {
+                    let mut item = GedcomMedia {
+                        xref,
+                        ..Default::default()
+                    };
+                    item.people.push(person.to_owned());
+                    media.push(item);
+                }
+            }
+        } else if let Some(index) = media_index {
+            match (line.level, line.tag) {
+                (1, "FILE") => media[index].path = line.value.unwrap_or_default().to_owned(),
+                (1, "TITL") => media[index].caption = line.value.map(str::to_owned),
+                (2, "FORM") if media[index].kind.is_none() => {
+                    media[index].kind = line.value.map(str::to_owned)
+                }
+                (1, "_KIND") => media[index].kind = line.value.map(str::to_owned),
+                (1, "_DATE") => media[index].date = line.value.map(str::to_owned),
+                (1, "_PLAC") => media[index].place = line.value.map(str::to_owned),
+                (1, "_SOUR") => {
+                    media[index].source_xref = line
+                        .xref
+                        .map(str::to_owned)
+                        .or_else(|| line.value.map(|v| v.trim_matches('@').to_owned()))
+                }
+                (1, "_NOTE") | (1, "NOTE") => media[index].notes = line.value.map(str::to_owned),
                 _ => {}
             }
         }
@@ -559,8 +746,38 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
         marriages,
         events,
         sources,
+        repositories,
+        collections,
+        media,
         facts,
+        opaque_records: opaque_records(text),
     })
+}
+
+fn opaque_records(text: &str) -> Vec<String> {
+    const SUPPORTED: [&str; 8] = [
+        "HEAD", "INDI", "FAM", "SOUR", "REPO", "OBJE", "_COLL", "TRLR",
+    ];
+    let mut records = Vec::new();
+    let mut current = Vec::<String>::new();
+    let mut supported = true;
+    for raw in text.lines() {
+        let Some(line) = parse_line(raw) else {
+            continue;
+        };
+        if line.level == 0 {
+            if !current.is_empty() && !supported {
+                records.push(current.join("\n"));
+            }
+            current.clear();
+            supported = SUPPORTED.contains(&line.tag);
+        }
+        current.push(raw.trim_end_matches('\r').to_owned());
+    }
+    if !current.is_empty() && !supported {
+        records.push(current.join("\n"));
+    }
+    records
 }
 
 /// Format a display name back into a GEDCOM NAME value, wrapping the last
@@ -728,6 +945,34 @@ pub fn write_with_data(
     sources: &[crate::Source],
     relationship_types: &[(String, String, String)],
     facts: &[crate::Fact],
+) -> String {
+    write_with_repository_data(
+        people,
+        links,
+        marriages,
+        events,
+        sources,
+        &[],
+        &[],
+        &[],
+        relationship_types,
+        facts,
+        &[],
+    )
+}
+
+pub fn write_with_repository_data(
+    people: &[crate::Person],
+    links: &[(String, String)],
+    marriages: &[crate::Event],
+    events: &[crate::Event],
+    sources: &[crate::Source],
+    repositories: &[crate::Repository],
+    collections: &[crate::Collection],
+    media: &[crate::Media],
+    relationship_types: &[(String, String, String)],
+    facts: &[crate::Fact],
+    opaque_records: &[String],
 ) -> String {
     use std::collections::BTreeMap;
 
@@ -989,6 +1234,12 @@ pub fn write_with_data(
         {
             out.push_str(&format!("1 NOTE {}\n", gedcom_text_line(notes)));
         }
+        for item in media
+            .iter()
+            .filter(|item| item.people.iter().any(|person_id| person_id == id))
+        {
+            out.push_str(&format!("1 OBJE @{}@\n", item.id));
+        }
         if let Some(fam_id) = famc.get(id) {
             out.push_str(&format!("1 FAMC @{fam_id}@\n"));
             if let Some(Some(pedi)) = famc_pedi.get(id) {
@@ -1084,6 +1335,114 @@ pub fn write_with_data(
             .filter(|detail| !detail.is_empty())
         {
             out.push_str(&format!("1 TEXT {detail}\n"));
+        }
+        for (tag, value) in [
+            ("_TYPE", source.source_type.as_deref()),
+            ("AUTH", source.creator.as_deref()),
+            ("PUBL", source.publication.as_deref()),
+            ("_REPOSITORY", source.repository.as_deref()),
+            ("_DATE", source.source_date.as_deref()),
+            ("_TRANS", source.transcription.as_deref()),
+            ("_NOTES", source.research_notes.as_deref()),
+            ("_QUALITY", source.quality.as_deref()),
+        ] {
+            if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+                out.push_str(&format!("1 {tag} {value}\n"));
+            }
+        }
+        if let Some(repository_id) = source.repository_id.as_deref() {
+            if let Some(repository) = repositories.iter().find(|repo| repo.id == repository_id) {
+                out.push_str(&format!("1 REPO @{}@\n", repository.id));
+                if let Some(collection) = source
+                    .collection_id
+                    .as_deref()
+                    .and_then(|id| collections.iter().find(|item| item.id == id))
+                {
+                    out.push_str(&format!("2 CALN {}\n", collection.name.trim()));
+                    if let Some(description) = collection
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                    {
+                        out.push_str(&format!("3 _DESC {description}\n"));
+                    }
+                    out.push_str(&format!("3 _COLLECTION @{}@\n", collection.id));
+                }
+            }
+        }
+    }
+    for repository in repositories {
+        out.push_str(&format!(
+            "0 @{}@ REPO\n1 NAME {}\n",
+            repository.id,
+            repository.name.trim()
+        ));
+        for (tag, value) in [
+            ("WWW", repository.url.as_deref()),
+            ("PHON", repository.contact.as_deref()),
+            ("NOTE", repository.notes.as_deref()),
+            ("ADDR", repository.address.as_deref()),
+        ] {
+            if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+                out.push_str(&format!("1 {tag} {value}\n"));
+            }
+        }
+    }
+    for collection in collections {
+        out.push_str(&format!(
+            "0 @{}@ _COLL\n1 NAME {}\n",
+            collection.id,
+            collection.name.trim()
+        ));
+        if let Some(repository_id) = collection.repository.as_deref() {
+            if repositories
+                .iter()
+                .any(|repository| repository.id == repository_id)
+            {
+                out.push_str(&format!("1 REPO @{repository_id}@\n"));
+            }
+        }
+        if let Some(description) = collection
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            out.push_str(&format!("1 _DESC {}\n", gedcom_text_line(description)));
+        }
+    }
+    for item in media {
+        out.push_str(&format!("0 @{}@ OBJE\n1 FILE {}\n", item.id, item.path));
+        let form = std::path::Path::new(&item.path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("bin");
+        out.push_str(&format!("2 FORM {}\n", form.to_ascii_uppercase()));
+        out.push_str(&format!("1 _KIND {}\n", item.kind));
+        for (tag, value) in [
+            ("TITL", item.caption.as_deref()),
+            ("_DATE", item.media_date.as_deref()),
+            ("_PLAC", item.place.as_deref()),
+            ("_NOTE", item.notes.as_deref()),
+        ] {
+            if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
+                out.push_str(&format!("1 {tag} {}\n", gedcom_text_line(value)));
+            }
+        }
+        if let Some(source) = item
+            .source_id
+            .as_deref()
+            .filter(|id| valid_sources.contains(id))
+        {
+            out.push_str(&format!("1 _SOUR @{source}@\n"));
+        }
+    }
+    for record in opaque_records {
+        let record = record.trim_end();
+        if !record.is_empty() {
+            out.push_str(record);
+            out.push('\n');
         }
     }
     out.push_str("0 TRLR\n");

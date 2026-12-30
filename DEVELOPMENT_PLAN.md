@@ -171,16 +171,16 @@ record what it proves, and mark the question resolved with a traceable history.
       tag, since kinds are free text).
 - [x] Round-trip a person's free-text notes through GEDCOM (a level-1 NOTE
       tag); this also closed a pre-existing silent-loss bug.
-- [ ] Round-trip enriched source metadata and a real REPO record for
+- [x] Round-trip enriched source metadata and a real REPO record for
       `Repository`/`Collection`.
-- [ ] Round-trip media (OBJE) references.
-- [ ] Publish a documented supported-tag matrix and round-trip fixtures
+- [x] Round-trip media (OBJE) references.
+- [x] Publish a documented supported-tag matrix and round-trip fixtures
       covering all of the above.
-- [ ] Preserve unsupported or vendor-specific GEDCOM records for re-export
+- [x] Preserve unsupported or vendor-specific GEDCOM records for re-export
       where practical; clearly report anything that cannot be preserved.
-- [ ] Add an import preview with record counts, conflicts, and duplicate
+- [x] Add an import preview with record counts, conflicts, and duplicate
       candidates before writing to a database.
-- [ ] Add duplicate comparison and a merge workflow that previews field,
+- [x] Add duplicate comparison and a merge workflow that previews field,
       relationship, citation, and media changes before commit.
 - [ ] Add database validation and repair tools with a backup before repair.
 - [ ] Add export privacy controls, especially for living people and private
@@ -250,17 +250,21 @@ records, and contradictory links (a pair recorded as both spouses and
 parent/child, or a child with more than two biological parents); it only
 reports what it finds; it never rewrites a record.
 
-Milestone 4 has started: `Repository` (name, address, URL, contact, notes)
-and `Collection` (an optional repository link, name, description) are
-first-class, reusable records, managed from a "Repositories & collections"
+Milestone 4 added first-class, reusable `Repository` (name, address, URL,
+contact, notes) and `Collection` (an optional repository link, name,
+description) records, managed from a "Repositories & collections"
 section on the Sources tab, independent of the free-text `repository` field
 a source already had (schema v19; that field is kept as-is, never replaced).
 A source can link to one repository and one collection via pickers next to
 its existing metadata fields; deleting a repository or collection detaches
 it from anything that referenced it (the source, or the collection's
-repository) without deleting that record. GEDCOM export stops whenever a
-source has either link, the same guard pattern used for its other enriched
-metadata, until a REPO-record round-trip is built under Milestone 5.
+repository) without deleting that record. GEDCOM source records now preserve
+Echelon's free-text source metadata (type, creator, publication, repository
+wording, date, transcription,
+research notes, and quality) through standard fields where available and
+documented Echelon extension tags for the remaining fields. Reusable
+Repository records, source collection links, and all collection records now
+round-trip through REPO, CALN, and the Echelon `_COLL` record extension.
 
 The per-person research checklist (`research_item`, Milestone 1) now also
 carries a priority (High/Medium/Low), a due date, a place, an optional link
@@ -282,12 +286,13 @@ original file; images get an inline thumbnail and a larger "View" preview
 (via `egui_extras`'s image loader), and a missing-file warning with a
 "Locate file…" picker appears whenever the path no longer resolves.
 Deleting a person or source detaches its link; deleting a media record
-never touches the file on disk. GEDCOM export stops whenever any media
-record exists, the same guard pattern used elsewhere, until an OBJE
-round-trip is built under Milestone 5.
+never touches the file on disk. GEDCOM media references now round-trip through
+OBJE/FILE records, including file path, kind, caption, date, place, source,
+notes, and links to people. Import infers a media kind from the file extension
+when a record does not include Echelon's `_KIND` tag.
 
-Milestone 5 has started on its first item (expanded GEDCOM round-trip).
-Parent-child relationship type now round-trips through GEDCOM's FAMC/PEDI
+Milestone 5's GEDCOM interchange work now covers the expanded round-trip
+scope. Parent-child relationship type now round-trips through GEDCOM's FAMC/PEDI
 tag: Adoptive, Step, Foster, Guardian, and Other each write a PEDI value
 (the standard "adopted"/"foster" for the first two, a non-standard but
 stable lowercase word for the rest, since 5.5.1's controlled PEDI
@@ -325,14 +330,13 @@ support, so any multi-line free text it writes (a person's notes, a fact's
 note) is flattened to one line, words space-joined, rather than ever
 splitting into un-leveled lines that would corrupt the file.
 
-Still remaining under Milestone 5's first item: enriched source metadata
-and a real REPO record for `Repository`/`Collection`, and media (OBJE) —
-both still stop export today, the same guard pattern used throughout — plus
-the documented supported-tag matrix and round-trip fixtures that are this
-item's exit artifact. None of Milestone 5's other five items (preserving
-vendor-specific records, an import preview, duplicate/merge workflow,
-database validation and repair, or export privacy controls) has been
-started yet.
+The Milestone 5 GEDCOM interchange slice now preserves unsupported top-level
+records as opaque blocks in each database, includes them in subsequent exports,
+and reports the limitations around ignored subordinate tags and cross-reference
+rewriting in the import notice and `docs/gedcom-support.md`. The round-trip
+matrix and test coverage are in place. Still to do under Milestone 5 are an
+import preview, duplicate/merge workflow, database validation and repair, and
+export privacy controls.
 
 ## Scope boundary
 

@@ -15,6 +15,23 @@ pub struct HistoryEntry {
     pub record_count: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct PersonMergePreview {
+    pub keep: Person,
+    pub merge: Person,
+    pub fill_fields: Vec<&'static str>,
+    pub combine_notes: bool,
+    pub relationship_moves: usize,
+    pub relationship_coalesces: usize,
+    pub relationship_citations: usize,
+    pub facts: usize,
+    pub fact_citations: usize,
+    pub events: usize,
+    pub research_items: usize,
+    pub media_links: usize,
+    pub blockers: Vec<String>,
+}
+
 pub struct Store {
     pub(crate) connection: Connection,
     pub(crate) database_path: PathBuf,
@@ -56,7 +73,7 @@ impl Store {
         check.prepare("SELECT id, name, birth_place FROM person LIMIT 0")?;
         check.prepare("SELECT parent_id, child_id FROM parent_child LIMIT 0")?;
         let version: i64 = check.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 21 {
+        if version > 22 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
@@ -72,13 +89,13 @@ impl Store {
         }
         let connection = Connection::open(path)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 21 {
+        if version > 22 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
         }
         // Preserve the original file before any schema upgrade.
-        if version < 21 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
+        if version < 22 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
             crate::safety::create_backup(&connection, path)?;
         }
         connection.execute_batch(
@@ -546,6 +563,22 @@ impl Store {
                 Err(error)
             })?;
         }
+        if version < 22 {
+            (|| -> rusqlite::Result<()> {
+                connection.execute_batch("BEGIN IMMEDIATE;")?;
+                connection.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS gedcom_opaque_record (
+                        id INTEGER PRIMARY KEY,
+                        record_text TEXT NOT NULL UNIQUE
+                     );",
+                )?;
+                connection.execute_batch("PRAGMA user_version = 22; COMMIT;")
+            })()
+            .or_else(|error| {
+                let _ = connection.execute_batch("ROLLBACK;");
+                Err(error)
+            })?;
+        }
         crate::safety::initialize_history(&connection)?;
         let mut store = Self {
             connection,
@@ -662,6 +695,229 @@ impl Store {
         })
     }
 
+    pub fn preview_person_merge(
+        &self,
+        keep_id: &str,
+        merge_id: &str,
+    ) -> rusqlite::Result<PersonMergePreview> {
+        let keep_id_num = parse_id(keep_id)?;
+        let merge_id_num = parse_id(merge_id)?;
+        if keep_id_num == merge_id_num {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "Choose two different people to compare".into(),
+            ));
+        }
+        let people = self.load_people()?;
+        let keep = people
+            .iter()
+            .find(|person| person.id == keep_id)
+            .cloned()
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let merge = people
+            .iter()
+            .find(|person| person.id == merge_id)
+            .cloned()
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let person_name = |id: &str| {
+            people
+                .iter()
+                .find(|person| person.id == id)
+                .map(|person| person.name.clone())
+                .unwrap_or_else(|| id.to_owned())
+        };
+        let present =
+            |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
+        let fields = [
+            ("sex", &keep.sex, &merge.sex),
+            ("birth date", &keep.birth_date, &merge.birth_date),
+            ("birth place", &keep.birth_place, &merge.birth_place),
+            ("death date", &keep.death_date, &merge.death_date),
+            ("death place", &keep.death_place, &merge.death_place),
+        ];
+        let fill_fields = fields
+            .iter()
+            .filter_map(|(label, destination, source)| {
+                (!present(destination) && present(source)).then_some(*label)
+            })
+            .collect();
+        let combine_notes = present(&keep.notes)
+            && present(&merge.notes)
+            && keep.notes.as_deref() != merge.notes.as_deref();
+        let mut blockers = Vec::new();
+        let all_relationships = self.load_relationships()?;
+        let hypothetical_links = self
+            .all_links()?
+            .into_iter()
+            .map(|(parent, child)| {
+                (
+                    if parent == merge_id {
+                        keep_id.to_owned()
+                    } else {
+                        parent
+                    },
+                    if child == merge_id {
+                        keep_id.to_owned()
+                    } else {
+                        child
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        if crate::validation::check(&people, &hypothetical_links, &[], &[])
+            .iter()
+            .any(|issue| issue.kind == crate::validation::IssueKind::Cycle)
+        {
+            blockers.push("Merging would create or preserve a parent-child cycle.".into());
+        }
+        let mut relationship_moves = 0;
+        let mut relationship_coalesces = 0;
+        let mut relationship_citations = 0;
+        for source in all_relationships.iter().filter(|relationship| {
+            relationship.parent == merge_id || relationship.child == merge_id
+        }) {
+            let parent = if source.parent == merge_id {
+                keep_id
+            } else {
+                &source.parent
+            };
+            let child = if source.child == merge_id {
+                keep_id
+            } else {
+                &source.child
+            };
+            if parent == child {
+                blockers.push(format!(
+                    "Merging would create a self relationship for {}.",
+                    keep.name
+                ));
+                continue;
+            }
+            let source_detail = self.relationship(&source.parent, &source.child)?;
+            relationship_citations += source_detail.citations.len();
+            if let Some(existing) = all_relationships
+                .iter()
+                .find(|relationship| relationship.parent == parent && relationship.child == child)
+            {
+                relationship_coalesces += 1;
+                let existing_detail = self.relationship(&existing.parent, &existing.child)?;
+                if existing_detail.relationship_type != source_detail.relationship_type
+                    || existing_detail.date != source_detail.date
+                    || existing_detail.place != source_detail.place
+                    || existing_detail.note != source_detail.note
+                {
+                    blockers.push(format!(
+                        "The relationship between {} and {} has different recorded details.",
+                        person_name(parent),
+                        person_name(child)
+                    ));
+                }
+                for citation in &source_detail.citations {
+                    if let Some(other) = existing_detail
+                        .citations
+                        .iter()
+                        .find(|other| other.source == citation.source)
+                        && other.detail != citation.detail
+                    {
+                        blockers.push(format!(
+                            "The relationship citation to {} has different page details.",
+                            citation.source
+                        ));
+                    }
+                }
+            } else {
+                relationship_moves += 1;
+            }
+        }
+        let has_self_partnership: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM event WHERE (person_id=?1 AND partner_id=?2) OR (person_id=?2 AND partner_id=?1))",
+            params![keep_id_num, merge_id_num],
+            |row| row.get(0),
+        )?;
+        if has_self_partnership {
+            blockers.push("These people are already linked as partners; merging would create a person partnered with themself.".into());
+        }
+        let count = |sql: &str| {
+            self.connection
+                .query_row(sql, params![merge_id_num], |row| row.get::<_, i64>(0))
+                .map(|value| value as usize)
+        };
+        Ok(PersonMergePreview {
+            keep,
+            merge,
+            fill_fields,
+            combine_notes,
+            relationship_moves,
+            relationship_coalesces,
+            relationship_citations,
+            facts: count("SELECT count(*) FROM fact WHERE person_id=?1")?,
+            fact_citations: count(
+                "SELECT count(*) FROM fact_source fs JOIN fact f ON f.id=fs.fact_id WHERE f.person_id=?1",
+            )?,
+            events: count("SELECT count(*) FROM event WHERE person_id=?1 OR partner_id=?1")?,
+            research_items: count(
+                "SELECT count(*) FROM research_item WHERE person_id=?1 OR related_person_id=?1",
+            )?,
+            media_links: count("SELECT count(*) FROM media_person WHERE person_id=?1")?,
+            blockers,
+        })
+    }
+
+    /// Merge one person into another as one undoable database action.
+    /// Conflicting parent-child details or a self-link block the merge.
+    pub fn merge_person(&mut self, keep_id: &str, merge_id: &str) -> rusqlite::Result<()> {
+        self.edit("Merge people", |store| {
+            let preview = store.preview_person_merge(keep_id, merge_id)?;
+            if let Some(blocker) = preview.blockers.first() {
+                return Err(rusqlite::Error::InvalidParameterName(blocker.clone()));
+            }
+            let keep = parse_id(keep_id)?;
+            let merge = parse_id(merge_id)?;
+            let tx = store.connection.savepoint()?;
+            let relationships = tx
+                .prepare("SELECT parent_id, child_id, relationship_type, date, place, note FROM parent_child WHERE parent_id=?1 OR child_id=?1 ORDER BY parent_id, child_id")?
+                .query_map([merge], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?, row.get::<_, Option<String>>(5)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut citations = Vec::new();
+            for (parent, child, _, _, _, _) in &relationships {
+                let mut statement = tx.prepare("SELECT source_id, detail FROM parent_child_source WHERE parent_id=?1 AND child_id=?2")?;
+                citations.extend(statement.query_map(params![parent, child], |row| Ok((*parent, *child, row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?);
+            }
+            tx.execute("DELETE FROM parent_child WHERE parent_id=?1 OR child_id=?1", [merge]).map_err(|error| rusqlite::Error::InvalidParameterName(format!("Could not move family links: {error}")))?;
+            for (old_parent, old_child, relationship_type, date, place, note) in relationships {
+                let parent = if old_parent == merge { keep } else { old_parent };
+                let child = if old_child == merge { keep } else { old_child };
+                let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM parent_child WHERE parent_id=?1 AND child_id=?2)", params![parent, child], |row| row.get(0))?;
+                if !exists {
+                    tx.execute("INSERT INTO parent_child(parent_id, child_id, relationship_type, date, place, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![parent, child, relationship_type, date, place, note]).map_err(|error| rusqlite::Error::InvalidParameterName(format!("Could not move family link: {error}")))?;
+                }
+            }
+            for (old_parent, old_child, source, detail) in citations {
+                let parent = if old_parent == merge { keep } else { old_parent };
+                let child = if old_child == merge { keep } else { old_child };
+                tx.execute("INSERT OR IGNORE INTO parent_child_source(parent_id, child_id, source_id, detail) VALUES (?1, ?2, ?3, ?4)", params![parent, child, source, detail]).map_err(|error| rusqlite::Error::InvalidParameterName(format!("Could not move relationship citation: {error}")))?;
+            }
+            tx.execute("UPDATE event SET person_id=?1 WHERE person_id=?2", params![keep, merge]).map_err(|error| rusqlite::Error::InvalidParameterName(format!("Could not move events: {error}")))?;
+            tx.execute("UPDATE event SET partner_id=?1 WHERE partner_id=?2", params![keep, merge]).map_err(|error| rusqlite::Error::InvalidParameterName(format!("Could not move partnerships: {error}")))?;
+            tx.execute("UPDATE fact SET person_id=?1 WHERE person_id=?2", params![keep, merge]).map_err(|error| rusqlite::Error::InvalidParameterName(format!("Could not move facts: {error}")))?;
+            tx.execute("UPDATE research_item SET person_id=?1 WHERE person_id=?2", params![keep, merge]).map_err(|error| rusqlite::Error::InvalidParameterName(format!("Could not move research tasks: {error}")))?;
+            tx.execute("UPDATE research_item SET related_person_id=?1 WHERE related_person_id=?2", params![keep, merge]).map_err(|error| rusqlite::Error::InvalidParameterName(format!("Could not move related-person references: {error}")))?;
+            tx.execute("INSERT OR IGNORE INTO media_person(media_id, person_id) SELECT media_id, ?1 FROM media_person WHERE person_id=?2", params![keep, merge]).map_err(|error| rusqlite::Error::InvalidParameterName(format!("Could not move media links: {error}")))?;
+            tx.execute("DELETE FROM media_person WHERE person_id=?1", [merge])?;
+            tx.execute("INSERT OR IGNORE INTO alias(person_id, value) SELECT ?1, value FROM alias WHERE person_id=?2 AND lower(trim(value)) <> lower(trim((SELECT name FROM person WHERE id=?1)))", params![keep, merge])?;
+            let merge_person = tx.query_row("SELECT name, sex, birth_date, birth_place, death_date, death_place, favorite, notes FROM person WHERE id=?1", [merge], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?, row.get::<_, Option<String>>(5)?, row.get::<_, bool>(6)?, row.get::<_, Option<String>>(7)?)))?;
+            if !merge_person.0.trim().eq_ignore_ascii_case(&preview.keep.name) {
+                tx.execute("INSERT OR IGNORE INTO alias(person_id, value) VALUES (?1, ?2)", params![keep, merge_person.0])?;
+            }
+            tx.execute("UPDATE person SET sex=COALESCE(NULLIF(trim(sex),''), ?1), birth_date=COALESCE(NULLIF(trim(birth_date),''), ?2), birth_place=COALESCE(NULLIF(trim(birth_place),''), ?3), death_date=COALESCE(NULLIF(trim(death_date),''), ?4), death_place=COALESCE(NULLIF(trim(death_place),''), ?5), favorite=MAX(favorite, ?6), notes=CASE WHEN NULLIF(trim(notes),'') IS NULL THEN ?7 WHEN NULLIF(trim(?7),'') IS NULL OR notes=?7 THEN notes ELSE notes || char(10) || char(10) || ?7 END WHERE id=?8", params![merge_person.1, merge_person.2, merge_person.3, merge_person.4, merge_person.5, merge_person.6, merge_person.7, keep])?;
+            tx.execute("DELETE FROM alias WHERE person_id=?1", [merge])?;
+            tx.execute("DELETE FROM person WHERE id=?1", [merge]).map_err(|error| rusqlite::Error::InvalidParameterName(format!("Could not remove merged person: {error}")))?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Import a parsed GEDCOM tree into this database in one transaction.
     ///
     /// Every INDI becomes a new person (fresh ids are assigned; GEDCOM xrefs are
@@ -677,6 +933,10 @@ impl Store {
             std::collections::HashMap::with_capacity(tree.people.len());
         let mut source_id_of: std::collections::HashMap<&str, i64> =
             std::collections::HashMap::with_capacity(tree.sources.len());
+        let mut repository_id_of: std::collections::HashMap<&str, i64> =
+            std::collections::HashMap::with_capacity(tree.repositories.len());
+        let mut collection_id_of: std::collections::HashMap<&str, i64> =
+            std::collections::HashMap::with_capacity(tree.collections.len());
         for person in &tree.people {
             let name = person.name.trim();
             let name = if name.is_empty() { "Unknown" } else { name };
@@ -732,12 +992,49 @@ impl Store {
                 }
             }
         }
-        for source in &tree.sources {
+        for repository in &tree.repositories {
             tx.execute(
-                "INSERT INTO source(title, detail) VALUES (?1, ?2)",
-                params![if source.title.trim().is_empty() { "Untitled source" } else { source.title.trim() }, clean_optional(source.detail.as_deref())],
+                "INSERT INTO repository(name, address, url, contact, notes) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![if repository.name.trim().is_empty() { "Unnamed repository" } else { repository.name.trim() }, clean_optional(repository.address.as_deref()), clean_optional(repository.url.as_deref()), clean_optional(repository.contact.as_deref()), clean_optional(repository.notes.as_deref())],
             )?;
-            source_id_of.insert(source.xref.as_str(), tx.last_insert_rowid());
+            repository_id_of.insert(repository.xref.as_str(), tx.last_insert_rowid());
+        }
+        for collection in &tree.collections {
+            let repository_id = collection.repository_xref.as_deref().and_then(|xref| repository_id_of.get(xref).copied());
+            tx.execute(
+                "INSERT INTO collection(repository_id, name, description) VALUES (?1, ?2, ?3)",
+                params![repository_id, if collection.name.trim().is_empty() { "Unnamed collection" } else { collection.name.trim() }, clean_optional(collection.description.as_deref())],
+            )?;
+            collection_id_of.insert(collection.xref.as_str(), tx.last_insert_rowid());
+        }
+        for source in &tree.sources {
+            let repository_id = source.repository_xref.as_deref().and_then(|xref| repository_id_of.get(xref).copied());
+            let mut collection_id = source.collection_xref.as_deref().and_then(|xref| collection_id_of.get(xref).copied());
+            if collection_id.is_none() {
+                if let (Some(repository_id), Some(name)) = (repository_id, source.collection_name.as_deref().map(str::trim).filter(|name| !name.is_empty())) {
+                    tx.execute("INSERT INTO collection(repository_id, name, description) VALUES (?1, ?2, ?3)", params![repository_id, name, clean_optional(source.collection_description.as_deref())])?;
+                    collection_id = Some(tx.last_insert_rowid());
+                }
+            }
+            tx.execute(
+                "INSERT INTO source(title, detail, source_type, creator, publication, repository, source_date, transcription, research_notes, quality, repository_id, collection_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    if source.title.trim().is_empty() { "Untitled source" } else { source.title.trim() },
+                    clean_optional(source.detail.as_deref()),
+                    clean_optional(source.source_type.as_deref()),
+                    clean_optional(source.creator.as_deref()),
+                    clean_optional(source.publication.as_deref()),
+                    clean_optional(source.repository.as_deref()),
+                    clean_optional(source.source_date.as_deref()),
+                    clean_optional(source.transcription.as_deref()),
+                    clean_optional(source.research_notes.as_deref()),
+                    clean_optional(source.quality.as_deref()),
+                    repository_id,
+                    collection_id,
+                ],
+            )?;
+            let source_id = tx.last_insert_rowid();
+            source_id_of.insert(source.xref.as_str(), source_id);
         }
         for marriage in &tree.marriages {
             if let (Some(&person), Some(&partner)) = (
@@ -806,6 +1103,40 @@ impl Store {
                     )?;
                 }
             }
+        }
+        for media in &tree.media {
+            let path = media.path.trim();
+            if path.is_empty() {
+                continue;
+            }
+            let raw_kind = media.kind.as_deref().unwrap_or("").trim();
+            let kind = if Self::MEDIA_KINDS.contains(&raw_kind) {
+                raw_kind
+            } else {
+                match std::path::Path::new(path).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+                    "jpg" | "jpeg" | "png" | "gif" | "tif" | "tiff" | "bmp" | "webp" => "Image",
+                    "mp3" | "wav" | "m4a" | "ogg" | "flac" => "Audio",
+                    "mp4" | "mov" | "avi" | "mkv" | "webm" => "Video",
+                    _ => "Document",
+                }
+            };
+            let source_id = media.source_xref.as_deref().and_then(|xref| source_id_of.get(xref).copied());
+            tx.execute(
+                "INSERT INTO media(path, kind, caption, media_date, place, source_id, notes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![path, kind, clean_optional(media.caption.as_deref()), clean_optional(media.date.as_deref()), clean_optional(media.place.as_deref()), source_id, clean_optional(media.notes.as_deref())],
+            )?;
+            let media_id = tx.last_insert_rowid();
+            for person_xref in &media.people {
+                if let Some(&person_id) = id_of.get(person_xref.as_str()) {
+                    tx.execute("INSERT OR IGNORE INTO media_person(media_id, person_id) VALUES (?1, ?2)", params![media_id, person_id])?;
+                }
+            }
+        }
+        for record in &tree.opaque_records {
+            tx.execute(
+                "INSERT OR IGNORE INTO gedcom_opaque_record(record_text) VALUES (?1)",
+                [record],
+            )?;
         }
         tx.commit()?;
         Ok(tree.people.len())
@@ -2238,6 +2569,13 @@ impl Store {
     }
 
     pub const MEDIA_KINDS: [&'static str; 4] = ["Image", "Document", "Audio", "Video"];
+
+    pub fn load_gedcom_opaque_records(&self) -> rusqlite::Result<Vec<String>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT record_text FROM gedcom_opaque_record ORDER BY id")?;
+        statement.query_map([], |row| row.get(0))?.collect()
+    }
 
     pub fn load_media(&self) -> rusqlite::Result<Vec<Media>> {
         let mut stmt = self.connection.prepare(

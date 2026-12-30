@@ -120,6 +120,11 @@ struct EchelonApp {
     picker_new_name: String,
     pending_switch: Option<(std::path::PathBuf, bool)>,
     pending_import: Option<std::path::PathBuf>,
+    pending_import_tree: Option<echelon::gedcom::GedcomTree>,
+    pending_import_preview: Option<GedcomImportPreview>,
+    merge_keep: Option<String>,
+    merge_duplicate: Option<String>,
+    pending_person_merge: Option<(String, String)>,
     export_name: String,
     tree_export_name: String,
     picker_task: Option<PickerTab>,
@@ -169,6 +174,119 @@ struct EchelonApp {
     tree_labels: std::collections::HashMap<String, (String, String)>,
 }
 
+#[derive(Default)]
+struct GedcomImportPreview {
+    people: usize,
+    relationships: usize,
+    marriages: usize,
+    events: usize,
+    facts: usize,
+    sources: usize,
+    repositories: usize,
+    collections: usize,
+    media: usize,
+    opaque_records: usize,
+    duplicate_candidates: Vec<String>,
+    conflicts: Vec<String>,
+}
+
+fn import_name_key(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn gedcom_import_preview(
+    tree: &echelon::gedcom::GedcomTree,
+    existing: &[Person],
+) -> GedcomImportPreview {
+    let mut preview = GedcomImportPreview {
+        people: tree.people.len(),
+        relationships: tree.links.len(),
+        marriages: tree.marriages.len(),
+        events: tree.events.len(),
+        facts: tree.facts.len(),
+        sources: tree.sources.len(),
+        repositories: tree.repositories.len(),
+        collections: tree.collections.len(),
+        media: tree.media.len(),
+        opaque_records: tree.opaque_records.len(),
+        ..Default::default()
+    };
+    for (index, person) in tree.people.iter().enumerate() {
+        let name = import_name_key(&person.name);
+        if name.is_empty() {
+            continue;
+        }
+        for current in existing {
+            let matches = import_name_key(&current.name) == name
+                || current
+                    .aliases
+                    .iter()
+                    .any(|alias| import_name_key(alias) == name);
+            if !matches {
+                continue;
+            }
+            preview.duplicate_candidates.push(format!(
+                "{} ↔ {} ({})",
+                person.name, current.name, current.id
+            ));
+            let fields = [
+                (
+                    "birth date",
+                    person.birth_date.as_deref(),
+                    current.birth_date.as_deref(),
+                ),
+                (
+                    "birth place",
+                    person.birth_place.as_deref(),
+                    current.birth_place.as_deref(),
+                ),
+                (
+                    "death date",
+                    person.death_date.as_deref(),
+                    current.death_date.as_deref(),
+                ),
+                (
+                    "death place",
+                    person.death_place.as_deref(),
+                    current.death_place.as_deref(),
+                ),
+                ("sex", person.sex.as_deref(), current.sex.as_deref()),
+            ];
+            let differences = fields
+                .iter()
+                .filter_map(|(label, imported, recorded)| match (imported, recorded) {
+                    (Some(imported), Some(recorded))
+                        if !imported.trim().eq_ignore_ascii_case(recorded.trim()) =>
+                    {
+                        Some(*label)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !differences.is_empty() {
+                preview.conflicts.push(format!(
+                    "{} ↔ {} (different {})",
+                    person.name,
+                    current.name,
+                    differences.join(", ")
+                ));
+            }
+        }
+        for earlier in &tree.people[..index] {
+            if import_name_key(&earlier.name) == name {
+                preview.duplicate_candidates.push(format!(
+                    "{} ↔ {} (both in this file)",
+                    person.name, earlier.name
+                ));
+            }
+        }
+    }
+    preview
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MainView {
     Database,
@@ -177,6 +295,7 @@ enum MainView {
     RecentEdits,
     Review,
     ResearchQueue,
+    Duplicates,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,6 +484,11 @@ impl EchelonApp {
             picker_new_name: String::new(),
             pending_switch: None,
             pending_import: None,
+            pending_import_tree: None,
+            pending_import_preview: None,
+            merge_keep: None,
+            merge_duplicate: None,
+            pending_person_merge: None,
             export_name: "echelon-export.ged".to_owned(),
             tree_export_name: "family-tree.svg".to_owned(),
             picker_task: None,
@@ -784,6 +908,249 @@ impl EchelonApp {
         if let Some(id) = navigate {
             self.select_person(id);
             self.set_view(MainView::Profile);
+        }
+    }
+
+    fn draw_duplicate_review(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Duplicate comparison");
+            ui.label(
+                egui::RichText::new(
+                    "Compare two people, review what will move, then merge one record into the other. Conflicting family-link details block the merge until they are resolved.",
+                )
+                .color(pal.muted),
+            );
+        });
+        if self.people.len() < 2 {
+            ui.label("Add or import at least two people to compare records.");
+            return;
+        }
+        if self
+            .merge_keep
+            .as_ref()
+            .is_none_or(|id| !self.people.iter().any(|p| &p.id == id))
+        {
+            self.merge_keep = self.people.first().map(|person| person.id.clone());
+        }
+        if self
+            .merge_duplicate
+            .as_ref()
+            .is_none_or(|id| !self.people.iter().any(|p| &p.id == id))
+            || self.merge_duplicate == self.merge_keep
+        {
+            self.merge_duplicate = self
+                .people
+                .iter()
+                .find(|person| Some(&person.id) != self.merge_keep.as_ref())
+                .map(|person| person.id.clone());
+        }
+        let mut keep_changed = false;
+        let mut duplicate_changed = false;
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("duplicate_keep_person")
+                .selected_text(
+                    self.merge_keep
+                        .as_ref()
+                        .and_then(|id| self.people.iter().find(|p| &p.id == id))
+                        .map(|p| format!("{} ({})", p.name, p.id))
+                        .unwrap_or_else(|| "Choose kept person".into()),
+                )
+                .show_ui(ui, |ui| {
+                    for person in &self.people {
+                        keep_changed |= ui
+                            .selectable_value(
+                                &mut self.merge_keep,
+                                Some(person.id.clone()),
+                                format!("{} ({})", person.name, person.id),
+                            )
+                            .changed();
+                    }
+                });
+            ui.label("keeps this record");
+            egui::ComboBox::from_id_salt("duplicate_merge_person")
+                .selected_text(
+                    self.merge_duplicate
+                        .as_ref()
+                        .and_then(|id| self.people.iter().find(|p| &p.id == id))
+                        .map(|p| format!("{} ({})", p.name, p.id))
+                        .unwrap_or_else(|| "Choose duplicate".into()),
+                )
+                .show_ui(ui, |ui| {
+                    for person in &self.people {
+                        duplicate_changed |= ui
+                            .selectable_value(
+                                &mut self.merge_duplicate,
+                                Some(person.id.clone()),
+                                format!("{} ({})", person.name, person.id),
+                            )
+                            .changed();
+                    }
+                });
+            ui.label("merges into it");
+        });
+        if keep_changed && self.merge_keep == self.merge_duplicate {
+            self.merge_duplicate = self
+                .people
+                .iter()
+                .find(|person| Some(&person.id) != self.merge_keep.as_ref())
+                .map(|person| person.id.clone());
+        } else if duplicate_changed && self.merge_keep == self.merge_duplicate {
+            self.merge_keep = self
+                .people
+                .iter()
+                .find(|person| Some(&person.id) != self.merge_duplicate.as_ref())
+                .map(|person| person.id.clone());
+        }
+        if keep_changed || duplicate_changed {
+            self.pending_person_merge = None;
+        }
+        let (Some(keep_id), Some(merge_id)) = (&self.merge_keep, &self.merge_duplicate) else {
+            return;
+        };
+        if keep_id == merge_id {
+            ui.label("Choose two different people.");
+            return;
+        }
+        let preview = self
+            .store
+            .as_ref()
+            .and_then(|store| store.preview_person_merge(keep_id, merge_id).ok());
+        let Some(preview) = preview else {
+            ui.label("Could not load these people for comparison.");
+            return;
+        };
+        ui.add_space(10.0);
+        ui.columns(2, |columns| {
+            for (column, person) in columns.iter_mut().zip([&preview.keep, &preview.merge]) {
+                card_frame(pal).show(column, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.heading(format!("{} ({})", person.name, person.id));
+                    for (label, value) in [
+                        ("Sex", person.sex.as_deref().unwrap_or("—")),
+                        ("Birth date", person.birth_date.as_deref().unwrap_or("—")),
+                        ("Birth place", person.birth_place.as_deref().unwrap_or("—")),
+                        ("Death date", person.death_date.as_deref().unwrap_or("—")),
+                        ("Death place", person.death_place.as_deref().unwrap_or("—")),
+                        ("Notes", person.notes.as_deref().unwrap_or("—")),
+                    ] {
+                        ui.label(format!("{label}: {value}"));
+                    }
+                    ui.label(format!(
+                        "Aliases: {}",
+                        if person.aliases.is_empty() {
+                            "—".into()
+                        } else {
+                            person.aliases.join(", ")
+                        }
+                    ));
+                });
+            }
+        });
+        ui.add_space(10.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Merge preview");
+            if preview.fill_fields.is_empty() {
+                ui.label("No profile fields will be filled from the duplicate.");
+            } else {
+                ui.label(format!("Fill missing kept-record fields: {}", preview.fill_fields.join(", ")));
+            }
+            ui.label(if preview.combine_notes { "Append the duplicate's notes to the kept record." } else { "Keep the existing notes." });
+            ui.label(format!("Aliases carried over: {} · Family links moved: {} · Identical links coalesced: {} · Relationship citations retained: {}", preview.merge.aliases.len() + 1, preview.relationship_moves, preview.relationship_coalesces, preview.relationship_citations));
+            ui.label(format!("Facts moved: {} · Fact citations retained: {} · Events moved: {} · Research tasks moved: {} · Media links moved: {}", preview.facts, preview.fact_citations, preview.events, preview.research_items, preview.media_links));
+            if !preview.blockers.is_empty() {
+                ui.add_space(6.0);
+                ui.strong("Resolve these conflicts before merging:");
+                for blocker in &preview.blockers {
+                    ui.label(egui::RichText::new(blocker).color(pal.accent_deep));
+                }
+            }
+        });
+        if let Some((pending_keep, pending_merge)) = self.pending_person_merge.clone() {
+            ui.add_space(10.0);
+            egui::Frame::new().fill(pal.accent_tint).corner_radius(8).inner_margin(12).show(ui, |ui| {
+                ui.strong(format!("Merge {} into {}?", preview.merge.name, preview.keep.name));
+                ui.label("The duplicate record will be removed after its fields, relationships, citations, events, tasks, and media links move to the kept person. This action can be undone from Recent edits.");
+                ui.horizontal(|ui| {
+                    if ui.button("Confirm merge").clicked() {
+                        self.commit_person_merge(&pending_keep, &pending_merge);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.pending_person_merge = None;
+                    }
+                });
+            });
+        } else if preview.blockers.is_empty() {
+            if ui
+                .button(format!(
+                    "Review merge of {} into {}…",
+                    preview.merge.name, preview.keep.name
+                ))
+                .clicked()
+            {
+                self.pending_person_merge = Some((keep_id.clone(), merge_id.clone()));
+            }
+        }
+    }
+
+    fn commit_person_merge(&mut self, keep_id: &str, merge_id: &str) {
+        let keep_name = self
+            .people
+            .iter()
+            .find(|person| person.id == keep_id)
+            .map(|person| person.name.clone())
+            .unwrap_or_else(|| keep_id.to_owned());
+        let merge_name = self
+            .people
+            .iter()
+            .find(|person| person.id == merge_id)
+            .map(|person| person.name.clone())
+            .unwrap_or_else(|| merge_id.to_owned());
+        let result = self
+            .store
+            .as_mut()
+            .ok_or_else(|| "No database is open.".to_owned())
+            .and_then(|store| {
+                store
+                    .merge_person(keep_id, merge_id)
+                    .map_err(|error| error.to_string())
+            });
+        match result {
+            Ok(()) => {
+                self.pending_person_merge = None;
+                let Some(store) = self.store.as_ref() else {
+                    return;
+                };
+                match (
+                    store.load_people(),
+                    store.all_links(),
+                    store.load_marriages(),
+                ) {
+                    (Ok(people), Ok(links), Ok(marriages)) => {
+                        self.people = people;
+                        self.links = links;
+                        self.marriages = marriages;
+                        self.recent_people.retain(|id| id != merge_id);
+                        if self.selected_id.as_deref() == Some(merge_id) {
+                            self.selected_id = Some(keep_id.to_owned());
+                        }
+                        self.merge_keep = Some(keep_id.to_owned());
+                        self.merge_duplicate = None;
+                        self.pending_person_merge = None;
+                        self.invalidate_views();
+                        self.notice = format!(
+                            "Merged {} into {}. You can undo this from Recent edits.",
+                            merge_name, keep_name
+                        );
+                    }
+                    (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+                        self.notice =
+                            format!("Merge was saved, but reloading the database failed: {error}");
+                    }
+                }
+            }
+            Err(error) => self.notice = format!("Could not merge these people: {error}"),
         }
     }
 
@@ -1381,18 +1748,33 @@ impl EchelonApp {
         }
     }
 
-    /// Read a GEDCOM file and import its people/links into the current database,
-    /// then refresh the in-memory people and link cache. Additive: existing
-    /// records are untouched.
-    fn import_gedcom_file(&mut self, path: &Path) -> Result<(), String> {
+    fn stage_gedcom_import(&mut self, path: &Path) {
+        let result = std::fs::read_to_string(path)
+            .map_err(|error| format!("Cannot read file: {error}"))
+            .and_then(|text| {
+                echelon::gedcom::parse(&text)
+                    .map_err(|error| format!("Not a usable GEDCOM: {error}"))
+            });
+        match result {
+            Ok(tree) => {
+                self.pending_import_preview = Some(gedcom_import_preview(&tree, &self.people));
+                self.pending_import_tree = Some(tree);
+                self.pending_import = Some(path.to_path_buf());
+            }
+            Err(error) => self.notice = error,
+        }
+    }
+
+    fn import_gedcom_tree(
+        &mut self,
+        path: &Path,
+        tree: &echelon::gedcom::GedcomTree,
+    ) -> Result<(), String> {
         self.invalidate_views();
         let Some(store) = self.store.as_mut() else {
             return Err("No database is open to import into.".into());
         };
-        let text =
-            std::fs::read_to_string(path).map_err(|error| format!("Cannot read file: {error}"))?;
-        let tree = echelon::gedcom::parse(&text)
-            .map_err(|error| format!("Not a usable GEDCOM: {error}"))?;
+        let opaque_record_count = tree.opaque_records.len();
         let count = store
             .import_gedcom(&tree)
             .map_err(|error| format!("Import failed (nothing changed): {error}"))?;
@@ -1411,7 +1793,7 @@ impl EchelonApp {
         self.selected_parent = None;
         self.editing_id = None;
         self.notice = format!(
-            "Imported {count} people from {}. Database now holds {} people.",
+            "Imported {count} people from {}. Database now holds {} people. Preserved {opaque_record_count} unsupported top-level record(s) for re-export. Unrecognized subordinate tags in supported records are not retained; links from preserved records to imported records may need review because Echelon assigns new IDs.",
             path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
@@ -1441,26 +1823,15 @@ impl EchelonApp {
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
-        let enriched_source_count = sources
-            .iter()
-            .filter(|source| {
-                source.source_type.is_some()
-                    || source.creator.is_some()
-                    || source.publication.is_some()
-                    || source.repository.is_some()
-                    || source.source_date.is_some()
-                    || source.transcription.is_some()
-                    || source.research_notes.is_some()
-                    || source.quality.is_some()
-                    || source.repository_id.is_some()
-                    || source.collection_id.is_some()
-            })
-            .count();
-        if enriched_source_count > 0 {
-            return Err(format!(
-                "GEDCOM export stopped: the current export path cannot preserve metadata on {enriched_source_count} source record(s). The database was not changed."
-            ));
-        }
+        let repositories = store
+            .load_repositories()
+            .map_err(|error| format!("Cannot load repositories: {error}"))?;
+        let collections = store
+            .load_collections()
+            .map_err(|error| format!("Cannot load collections: {error}"))?;
+        let opaque_records = store
+            .load_gedcom_opaque_records()
+            .map_err(|error| format!("Cannot load preserved GEDCOM records: {error}"))?;
         let relationship_types = self
             .links
             .iter()
@@ -1478,23 +1849,21 @@ impl EchelonApp {
                 "GEDCOM export stopped: {mixed_relationship_count} child/parent link(s) have a different recorded relationship type from their other parent in the same family (for example biological with one parent, adoptive with the other). The current export path can only record one type per child/family link. The database was not changed."
             ));
         }
-        let media_count = store
+        let media = store
             .load_media()
-            .map_err(|error| format!("Cannot check media records before export: {error}"))?
-            .len();
-        if media_count > 0 {
-            return Err(format!(
-                "GEDCOM export stopped: the current export path cannot preserve {media_count} media record(s) (images, documents, audio, or video). The database was not changed."
-            ));
-        }
-        let text = echelon::gedcom::write_with_data(
+            .map_err(|error| format!("Cannot load media: {error}"))?;
+        let text = echelon::gedcom::write_with_repository_data(
             &self.people,
             &self.links,
             &self.marriages,
             &events,
             &sources,
+            &repositories,
+            &collections,
+            &media,
             &relationship_types,
             &facts,
+            &opaque_records,
         );
         std::fs::write(path, text).map_err(|error| format!("Cannot write file: {error}"))?;
         self.notice = format!(
@@ -4696,9 +5065,14 @@ impl EchelonApp {
     }
 
     fn set_view(&mut self, view: MainView) {
+        if self.view != view {
+            self.pending_person_merge = None;
+        }
         if self.view == MainView::Database && view != MainView::Database {
             self.pending_switch = None;
             self.pending_import = None;
+            self.pending_import_tree = None;
+            self.pending_import_preview = None;
             self.picker_task = None;
         }
         self.view = view;
@@ -4708,6 +5082,8 @@ impl EchelonApp {
         self.picker_task = task;
         self.pending_switch = None;
         self.pending_import = None;
+        self.pending_import_tree = None;
+        self.pending_import_preview = None;
         self.picker_location = self.picker_dir.display().to_string();
         self.picker_location_error = None;
     }
@@ -4845,18 +5221,71 @@ impl EchelonApp {
                     }
                     ui.add_space(4.0);
                     if let Some(path) = self.pending_import.clone() {
-                        ui.strong("Import this GEDCOM into the current database:");
+                        ui.strong("Review GEDCOM import before writing:");
                         ui.label(
                             egui::RichText::new(path.display().to_string())
                                 .monospace()
                                 .color(pal.muted),
                         );
+                        if let Some(preview) = &self.pending_import_preview {
+                            ui.label(format!(
+                                "{} people · {} parent links · {} partnerships · {} events · {} facts · {} sources · {} repositories · {} collections · {} media · {} unsupported records",
+                                preview.people,
+                                preview.relationships,
+                                preview.marriages,
+                                preview.events,
+                                preview.facts,
+                                preview.sources,
+                                preview.repositories,
+                                preview.collections,
+                                preview.media,
+                                preview.opaque_records,
+                            ));
+                            ui.label(format!(
+                                "Potential duplicate candidates: {} · Conflicting details: {}",
+                                preview.duplicate_candidates.len(),
+                                preview.conflicts.len()
+                            ));
+                            if !preview.duplicate_candidates.is_empty() {
+                                ui.strong("Name matches to review");
+                                for candidate in preview.duplicate_candidates.iter().take(6) {
+                                    ui.label(candidate);
+                                }
+                                if preview.duplicate_candidates.len() > 6 {
+                                    ui.label(format!(
+                                        "and {} more",
+                                        preview.duplicate_candidates.len() - 6
+                                    ));
+                                }
+                            }
+                            if !preview.conflicts.is_empty() {
+                                ui.strong("Possible detail conflicts");
+                                for conflict in preview.conflicts.iter().take(6) {
+                                    ui.label(conflict);
+                                }
+                                if preview.conflicts.len() > 6 {
+                                    ui.label(format!(
+                                        "and {} more",
+                                        preview.conflicts.len() - 6
+                                    ));
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new(
+                                    "Import adds these records; duplicate candidates are not merged automatically.",
+                                )
+                                .small()
+                                .color(pal.muted),
+                            );
+                        }
                         ui.horizontal(|ui| {
                             if ui.button("Confirm import").clicked() {
                                 import_confirmed = true;
                             }
                             if ui.button("Cancel").clicked() {
                                 self.pending_import = None;
+                                self.pending_import_tree = None;
+                                self.pending_import_preview = None;
                             }
                         });
                         return;
@@ -4972,7 +5401,7 @@ impl EchelonApp {
                                 },
                                 "No GEDCOM files or folders here.",
                             ) {
-                                self.pending_import = Some(path);
+                                self.stage_gedcom_import(&path);
                             }
                         }
                         PickerTab::Export => {
@@ -5045,8 +5474,12 @@ impl EchelonApp {
                 Err(error) => self.notice = error,
             }
         }
-        if import_confirmed && let Some(path) = self.pending_import.take() {
-            match self.import_gedcom_file(&path) {
+        if import_confirmed
+            && let Some(path) = self.pending_import.take()
+            && let Some(tree) = self.pending_import_tree.take()
+        {
+            self.pending_import_preview = None;
+            match self.import_gedcom_tree(&path, &tree) {
                 Ok(()) => self.set_database_task(None),
                 Err(error) => self.notice = error,
             }
@@ -5422,6 +5855,7 @@ impl EchelonApp {
                             MainView::RecentEdits => "/ Family Tree / Recent edits",
                             MainView::Review => "/ Family Tree / Relationship review",
                             MainView::ResearchQueue => "/ Family Tree / Research queue",
+                            MainView::Duplicates => "/ Family Tree / Duplicate comparison",
                         })
                         .color(pal.muted),
                     );
@@ -5692,6 +6126,7 @@ impl EchelonApp {
                         (MainView::RecentEdits, "Recent edits"),
                         (MainView::Review, "Relationship review"),
                         (MainView::ResearchQueue, "Research queue"),
+                        (MainView::Duplicates, "Duplicate comparison"),
                     ] {
                         if ui.selectable_label(self.view == view, label).clicked() {
                             self.set_view(view);
@@ -5707,6 +6142,8 @@ impl EchelonApp {
                     self.draw_relationship_review(ui, pal);
                 } else if self.view == MainView::ResearchQueue {
                     self.draw_research_queue(ui, pal);
+                } else if self.view == MainView::Duplicates {
+                    self.draw_duplicate_review(ui, pal);
                 } else if self.view == MainView::Tree {
                     self.draw_tree_view(ui, pal);
                 } else {
@@ -7130,6 +7567,53 @@ mod tests {
             status: "Working".to_owned(),
             citations: Vec::new(),
         }
+    }
+
+    #[test]
+    fn gedcom_import_preview_counts_records_and_flags_duplicate_conflicting_details() {
+        let existing = Person {
+            id: "I8".into(),
+            name: "Ada Lovelace".into(),
+            aliases: vec!["Augusta Ada King".into()],
+            sex: Some("F".into()),
+            birth_place: Some("London".into()),
+            birth_date: Some("10 DEC 1815".into()),
+            death_date: None,
+            death_place: None,
+            favorite: false,
+            notes: None,
+            research_items: Vec::new(),
+            fact_texts: Vec::new(),
+        };
+        let mut tree = echelon::gedcom::GedcomTree::default();
+        tree.people.push(echelon::gedcom::GedcomPerson {
+            xref: "X1".into(),
+            name: "ada lovelace".into(),
+            birth_date: Some("11 DEC 1815".into()),
+            birth_place: Some("London".into()),
+            sex: Some("F".into()),
+            ..Default::default()
+        });
+        tree.links.push(("X1".into(), "X2".into()));
+        tree.events.push(echelon::gedcom::GedcomEvent {
+            person: "X1".into(),
+            kind: "Baptism".into(),
+            ..Default::default()
+        });
+        tree.sources.push(echelon::gedcom::GedcomSource {
+            xref: "S1".into(),
+            title: "Parish register".into(),
+            ..Default::default()
+        });
+        tree.opaque_records.push("0 @V1@ _VENDOR".into());
+        let preview = gedcom_import_preview(&tree, &[existing.clone()]);
+        assert_eq!(preview.people, 1);
+        assert_eq!(preview.relationships, 1);
+        assert_eq!(preview.events, 1);
+        assert_eq!(preview.sources, 1);
+        assert_eq!(preview.opaque_records, 1);
+        assert_eq!(preview.duplicate_candidates.len(), 1);
+        assert!(preview.conflicts[0].contains("birth date"));
     }
 
     #[test]
@@ -9469,11 +9953,12 @@ mod tests {
     }
 
     #[test]
-    fn gedcom_export_stops_when_a_source_is_linked_to_a_repository_or_collection() {
+    fn gedcom_export_preserves_source_repository_links() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("repo-link.ech");
         let mut app = EchelonApp::open(&path);
         let store = app.store.as_mut().unwrap();
+        store.add_person("Repository test person", None).unwrap();
         let source = store.add_source("Parish register", None).unwrap();
         let repo = store
             .add_repository("County Archive", None, None, None, None)
@@ -9481,30 +9966,45 @@ mod tests {
         store
             .set_source_repository(&source.id, Some(&repo.id))
             .unwrap();
+        app.people = store.load_people().unwrap();
         let target = dir.path().join("repo-link.ged");
-        let error = app.export_gedcom_file(&target).unwrap_err();
-        assert!(error.contains("source record"), "{error}");
-        assert!(!target.exists());
-
-        let store = app.store.as_mut().unwrap();
-        store.set_source_repository(&source.id, None).unwrap();
         app.export_gedcom_file(&target).unwrap();
-        assert!(target.exists());
+        let text = std::fs::read_to_string(&target).unwrap();
+        let parsed = echelon::gedcom::parse(&text).unwrap();
+        assert_eq!(parsed.repositories.len(), 1);
+        assert_eq!(parsed.repositories[0].name, "County Archive");
+        assert_eq!(
+            parsed.sources[0].repository_xref.as_deref(),
+            Some(repo.id.as_str())
+        );
     }
 
     #[test]
-    fn gedcom_export_stops_when_a_media_record_exists() {
+    fn gedcom_export_preserves_media_references() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("media-export.ech");
         let mut app = EchelonApp::open(&path);
         let store = app.store.as_mut().unwrap();
+        store.add_person("Media subject", None).unwrap();
         let media = store
-            .add_media("/tmp/photo.jpg", "Image", None, None, None, None, None, &[])
+            .add_media(
+                "/tmp/photo.jpg",
+                "Image",
+                Some("Family photo"),
+                None,
+                None,
+                None,
+                None,
+                &[],
+            )
             .unwrap();
+        app.people = app.store.as_ref().unwrap().load_people().unwrap();
         let target = dir.path().join("media-export.ged");
-        let error = app.export_gedcom_file(&target).unwrap_err();
-        assert!(error.contains("media record"), "{error}");
-        assert!(!target.exists());
+        app.export_gedcom_file(&target).unwrap();
+        let parsed = echelon::gedcom::parse(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(parsed.media.len(), 1);
+        assert_eq!(parsed.media[0].xref, media.id);
+        assert_eq!(parsed.media[0].caption.as_deref(), Some("Family photo"));
 
         app.store.as_mut().unwrap().delete_media(&media.id).unwrap();
         app.export_gedcom_file(&target).unwrap();
@@ -9544,7 +10044,18 @@ mod tests {
         assert!(reopened.marriages.is_empty());
         assert_eq!(reopened.people.len(), 2);
         assert!(EchelonApp::open(&path).marriages.is_empty());
-        reopened.import_gedcom_file(&exported).unwrap();
+        reopened.stage_gedcom_import(&exported);
+        assert_eq!(
+            reopened
+                .pending_import_preview
+                .as_ref()
+                .unwrap()
+                .duplicate_candidates
+                .len(),
+            2
+        );
+        let tree = reopened.pending_import_tree.take().unwrap();
+        reopened.import_gedcom_tree(&exported, &tree).unwrap();
         assert_eq!(reopened.marriages.len(), 1);
         reopened
             .switch_database(&dir.path().join("other.ech"), true)

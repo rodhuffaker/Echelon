@@ -521,6 +521,391 @@ fn import_gedcom_creates_people_aliases_and_links() {
 }
 
 #[test]
+fn enriched_source_metadata_round_trips_through_gedcom() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut original = Store::open(&dir.path().join("source-export.ech")).unwrap();
+    original.add_person("Source Test", None).unwrap();
+    let source = original
+        .add_source_with_metadata(
+            "Parish register",
+            Some("St Mary's, volume 4"),
+            Some("Church register"),
+            Some("J. Archivist"),
+            Some("County Archives, 1998"),
+            Some("County Archives"),
+            Some("1890–1910"),
+            Some("Entry transcribed from image"),
+            Some("Check adjacent pages"),
+            Some("Original"),
+        )
+        .unwrap();
+    let repo = original
+        .add_repository(
+            "County Archives",
+            Some("10 Archive Way"),
+            Some("https://archive.example"),
+            Some("555-0100"),
+            Some("Reference desk"),
+        )
+        .unwrap();
+    let collection = original
+        .add_collection(Some(&repo.id), "Parish books", Some("Volume 4"))
+        .unwrap();
+    let unlinked_collection = original
+        .add_collection(None, "Oral history interviews", Some("Recorded by family"))
+        .unwrap();
+    original
+        .set_source_repository(&source.id, Some(&repo.id))
+        .unwrap();
+    original
+        .set_source_collection(&source.id, Some(&collection.id))
+        .unwrap();
+    let people = original.load_people().unwrap();
+    let text = echelon::gedcom::write_with_repository_data(
+        &people,
+        &[],
+        &[],
+        &[],
+        &original.load_sources().unwrap(),
+        &original.load_repositories().unwrap(),
+        &original.load_collections().unwrap(),
+        &[],
+        &[],
+        &[],
+        &[],
+    );
+    let parsed = echelon::gedcom::parse(&text).unwrap();
+    let mut imported = Store::open(&dir.path().join("source-import.ech")).unwrap();
+    imported.import_gedcom(&parsed).unwrap();
+    let restored = imported.load_sources().unwrap().remove(0);
+    assert_eq!(restored.title, source.title);
+    assert_eq!(restored.detail, source.detail);
+    assert_eq!(restored.source_type, source.source_type);
+    assert_eq!(restored.creator, source.creator);
+    assert_eq!(restored.publication, source.publication);
+    assert_eq!(restored.repository, source.repository);
+    assert_eq!(restored.source_date, source.source_date);
+    assert_eq!(restored.transcription, source.transcription);
+    assert_eq!(restored.research_notes, source.research_notes);
+    assert_eq!(restored.quality, source.quality);
+    assert_eq!(imported.load_repositories().unwrap()[0].name, repo.name);
+    let mut restored_collections = imported.load_collections().unwrap();
+    assert_eq!(restored_collections.len(), 2);
+    let standalone = restored_collections
+        .iter()
+        .find(|item| item.name == unlinked_collection.name)
+        .unwrap();
+    assert_eq!(standalone.description, unlinked_collection.description);
+    assert_eq!(standalone.repository, None);
+    let restored_collection = restored_collections
+        .drain(..)
+        .find(|item| item.name == collection.name)
+        .unwrap();
+    assert_eq!(restored_collection.name, collection.name);
+    assert_eq!(restored_collection.description, collection.description);
+    assert_eq!(
+        restored.repository_id.as_deref(),
+        Some(restored_collection.repository.as_deref().unwrap())
+    );
+    assert_eq!(
+        restored.collection_id.as_deref(),
+        Some(restored_collection.id.as_str())
+    );
+}
+
+#[test]
+fn media_references_round_trip_through_gedcom() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut original = Store::open(&dir.path().join("media-export.ech")).unwrap();
+    let person = original.add_person("Media subject", None).unwrap();
+    let source = original.add_source("Photographer notes", None).unwrap();
+    let media = original
+        .add_media(
+            "/archive/family-photo.jpg",
+            "Image",
+            Some("Three generations"),
+            Some("about 1910"),
+            Some("Flagstaff"),
+            Some(&source.id),
+            Some("Back of photograph identifies the family"),
+            std::slice::from_ref(&person.id),
+        )
+        .unwrap();
+    let text = echelon::gedcom::write_with_repository_data(
+        &original.load_people().unwrap(),
+        &[],
+        &[],
+        &[],
+        &original.load_sources().unwrap(),
+        &[],
+        &[],
+        &original.load_media().unwrap(),
+        &[],
+        &[],
+        &[],
+    );
+    let parsed = echelon::gedcom::parse(&text).unwrap();
+    assert_eq!(parsed.media.len(), 1);
+    let mut imported = Store::open(&dir.path().join("media-import.ech")).unwrap();
+    imported.import_gedcom(&parsed).unwrap();
+    let restored = imported.load_media().unwrap().remove(0);
+    assert_eq!(restored.path, media.path);
+    assert_eq!(restored.kind, media.kind);
+    assert_eq!(restored.caption, media.caption);
+    assert_eq!(restored.media_date, media.media_date);
+    assert_eq!(restored.place, media.place);
+    assert_eq!(restored.notes, media.notes);
+    assert_eq!(restored.people.len(), 1);
+    assert_eq!(
+        imported.load_sources().unwrap()[0].title,
+        "Photographer notes"
+    );
+    assert_eq!(
+        restored.source_id.as_deref(),
+        Some(imported.load_sources().unwrap()[0].id.as_str())
+    );
+}
+
+#[test]
+fn unsupported_top_level_gedcom_records_survive_import_export_and_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "0 HEAD\n1 SOUR OtherProgram\n0 @I1@ INDI\n1 NAME Ada /Lovelace/\n0 @V1@ _VENDOR\n1 DATA retained verbatim\n2 NOTE vendor extension detail\n0 TRLR\n";
+    let tree = echelon::gedcom::parse(text).unwrap();
+    assert_eq!(tree.opaque_records.len(), 1);
+    assert!(tree.opaque_records[0].contains("2 NOTE vendor extension detail"));
+    let mut store = Store::open(&dir.path().join("opaque-import.ech")).unwrap();
+    store.import_gedcom(&tree).unwrap();
+    assert_eq!(
+        store.load_gedcom_opaque_records().unwrap(),
+        tree.opaque_records
+    );
+    let output = echelon::gedcom::write_with_repository_data(
+        &store.load_people().unwrap(),
+        &store.all_links().unwrap(),
+        &store.load_marriages().unwrap(),
+        &store.load_events().unwrap(),
+        &store.load_sources().unwrap(),
+        &store.load_repositories().unwrap(),
+        &store.load_collections().unwrap(),
+        &store.load_media().unwrap(),
+        &[],
+        &[],
+        &store.load_gedcom_opaque_records().unwrap(),
+    );
+    assert!(
+        output
+            .contains("0 @V1@ _VENDOR\n1 DATA retained verbatim\n2 NOTE vendor extension detail\n")
+    );
+    store.undo().unwrap();
+    assert!(store.load_gedcom_opaque_records().unwrap().is_empty());
+}
+
+#[test]
+fn person_merge_previews_and_moves_evidence_family_media_and_history_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("merge.ech")).unwrap();
+    let keep = store.add_person("Alex Example", None).unwrap();
+    let merge = store.add_person("Alexander Example", None).unwrap();
+    let child = store.add_person("Casey Example", None).unwrap();
+    store
+        .update_profile(
+            &merge.id,
+            &merge.name,
+            Some("M"),
+            Some("Dover"),
+            Some("1900"),
+            None,
+            None,
+        )
+        .unwrap();
+    store.update_notes(&keep.id, Some("Target notes")).unwrap();
+    store
+        .update_notes(&merge.id, Some("Additional notes"))
+        .unwrap();
+    store.add_alias(&merge.id, "Alex").unwrap();
+    let source = store.add_source("Birth register", None).unwrap();
+    store.add_parent(&merge.id, &child.id).unwrap();
+    store
+        .update_relationship_details(&merge.id, &child.id, Some("1922"), Some("Dover"), None)
+        .unwrap();
+    store
+        .add_relationship_citation(&merge.id, &child.id, &source.id, Some("page 8"))
+        .unwrap();
+    store
+        .add_fact(
+            &merge.id,
+            "Birth",
+            Some("1900"),
+            Some("1900"),
+            Some("Dover"),
+            None,
+            Some(&source.id),
+            Some("page 8"),
+        )
+        .unwrap();
+    store
+        .add_event(
+            "Census",
+            &merge.id,
+            None,
+            Some("1921"),
+            None,
+            Some(&source.id),
+        )
+        .unwrap();
+    store
+        .add_research_item(&merge.id, "Check parish register")
+        .unwrap();
+    let media = store
+        .add_media(
+            "/family/alex.jpg",
+            "Image",
+            Some("Alex"),
+            None,
+            None,
+            Some(&source.id),
+            None,
+            std::slice::from_ref(&merge.id),
+        )
+        .unwrap();
+
+    let preview = store.preview_person_merge(&keep.id, &merge.id).unwrap();
+    assert_eq!(preview.fill_fields, ["sex", "birth date", "birth place"]);
+    assert!(preview.combine_notes);
+    assert_eq!(preview.relationship_moves, 1);
+    assert_eq!(preview.relationship_citations, 1);
+    assert_eq!(preview.facts, 1);
+    assert_eq!(preview.fact_citations, 1);
+    assert_eq!(preview.events, 1);
+    assert_eq!(preview.research_items, 1);
+    assert_eq!(preview.media_links, 1);
+    assert!(preview.blockers.is_empty());
+
+    store.merge_person(&keep.id, &merge.id).unwrap();
+    let people = store.load_people().unwrap();
+    assert_eq!(people.len(), 2);
+    let kept = people.iter().find(|person| person.id == keep.id).unwrap();
+    assert_eq!(kept.name, "Alex Example");
+    assert_eq!(kept.birth_date.as_deref(), Some("1900"));
+    assert!(kept.aliases.contains(&"Alexander Example".to_owned()));
+    assert_eq!(
+        kept.notes.as_deref(),
+        Some("Target notes\n\nAdditional notes")
+    );
+    assert_eq!(
+        store
+            .relationship(&keep.id, &child.id)
+            .unwrap()
+            .citations
+            .len(),
+        1
+    );
+    assert_eq!(store.load_facts(&keep.id).unwrap()[0].citations.len(), 1);
+    assert_eq!(store.load_events().unwrap()[0].person, keep.id);
+    assert_eq!(store.load_research_items(&keep.id).unwrap().len(), 1);
+    let restored_media = store.load_media().unwrap().remove(0);
+    assert_eq!(restored_media.id, media.id);
+    assert!(restored_media.people.contains(&keep.id));
+    assert!(!restored_media.people.contains(&merge.id));
+
+    store.undo().unwrap();
+    assert_eq!(store.load_people().unwrap().len(), 3);
+    assert_eq!(
+        store
+            .relationship(&merge.id, &child.id)
+            .unwrap()
+            .citations
+            .len(),
+        1
+    );
+    assert_eq!(store.load_facts(&merge.id).unwrap().len(), 1);
+    assert!(store.load_media().unwrap()[0].people.contains(&merge.id));
+}
+
+#[test]
+fn person_merge_blocks_self_links_and_conflicting_relationship_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("merge-conflicts.ech")).unwrap();
+    let keep = store.add_person("Alex", None).unwrap();
+    let merge = store.add_person("Alex duplicate", None).unwrap();
+    let child = store.add_person("Casey", None).unwrap();
+    store.add_parent(&keep.id, &child.id).unwrap();
+    store
+        .add_parent_with_type(&merge.id, &child.id, "Adoptive")
+        .unwrap();
+    let preview = store.preview_person_merge(&keep.id, &merge.id).unwrap();
+    assert!(!preview.blockers.is_empty());
+    assert!(store.merge_person(&keep.id, &merge.id).is_err());
+    assert_eq!(store.load_people().unwrap().len(), 3);
+    assert_eq!(
+        store.relationship_type(&merge.id, &child.id).unwrap(),
+        "Adoptive"
+    );
+
+    store.remove_parent(&keep.id, &child.id).unwrap();
+    store.add_parent(&merge.id, &keep.id).unwrap();
+    let preview = store.preview_person_merge(&keep.id, &merge.id).unwrap();
+    assert!(
+        preview
+            .blockers
+            .iter()
+            .any(|blocker| blocker.contains("self relationship"))
+    );
+    assert!(store.merge_person(&keep.id, &merge.id).is_err());
+    assert_eq!(store.load_people().unwrap().len(), 3);
+}
+
+#[test]
+fn person_merge_coalesces_identical_family_links_and_unions_citations() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("merge-coalesce.ech")).unwrap();
+    let keep = store.add_person("Alex", None).unwrap();
+    let merge = store.add_person("Alex duplicate", None).unwrap();
+    let child = store.add_person("Casey", None).unwrap();
+    let first = store.add_source("First record", None).unwrap();
+    let second = store.add_source("Second record", None).unwrap();
+    store.add_parent(&keep.id, &child.id).unwrap();
+    store.add_parent(&merge.id, &child.id).unwrap();
+    store
+        .update_relationship_details(&keep.id, &child.id, Some("1920"), Some("Dover"), None)
+        .unwrap();
+    store
+        .update_relationship_details(&merge.id, &child.id, Some("1920"), Some("Dover"), None)
+        .unwrap();
+    store
+        .add_relationship_citation(&keep.id, &child.id, &first.id, Some("page 1"))
+        .unwrap();
+    store
+        .add_relationship_citation(&merge.id, &child.id, &second.id, Some("page 2"))
+        .unwrap();
+    let preview = store.preview_person_merge(&keep.id, &merge.id).unwrap();
+    assert_eq!(preview.relationship_coalesces, 1);
+    assert_eq!(preview.relationship_citations, 1);
+    assert!(preview.blockers.is_empty());
+    store.merge_person(&keep.id, &merge.id).unwrap();
+    let relationship = store.relationship(&keep.id, &child.id).unwrap();
+    assert_eq!(relationship.citations.len(), 2);
+    assert_eq!(relationship.date.as_deref(), Some("1920"));
+    store.undo().unwrap();
+    assert_eq!(
+        store
+            .relationship(&keep.id, &child.id)
+            .unwrap()
+            .citations
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .relationship(&merge.id, &child.id)
+            .unwrap()
+            .citations
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn events_and_sources_survive_reopen_with_citations_and_marriage_partner() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.ech");
@@ -1219,7 +1604,7 @@ fn stale_schema_version_with_new_columns_upgrades_without_losing_profile_data() 
     let version: i64 = raw
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 21);
+    assert_eq!(version, 22);
     store.undo().unwrap();
     assert!(store.load_research_items(&person.id).unwrap().is_empty());
 }
@@ -1280,7 +1665,7 @@ fn schema_v3_v7_and_v8_databases_upgrade_and_remain_reopenable() {
         let actual: i64 = raw
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(actual, 21);
+        assert_eq!(actual, 22);
     }
 }
 

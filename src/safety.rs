@@ -78,6 +78,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
             ),
             ("repository", "id,name,address,url,contact,notes", "id"),
             ("collection", "id,repository_id,name,description", "id"),
+            ("gedcom_opaque_record", "id,record_text", "id"),
             (
                 "event",
                 "id,kind,person_id,partner_id,date,place,source_id,partnership_type",
@@ -357,6 +358,9 @@ fn change_description(table: &str, operation: &str) -> String {
                 ]));
             }
             text
+        }
+        "gedcom_opaque_record" => {
+            format!("'{verb} preserved GEDCOM record: ' || substr({row}.record_text, 1, 120)")
         }
         "media" => {
             let mut text = format!("'{verb} media: ' || COALESCE({row}.caption, {row}.path)");
