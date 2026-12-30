@@ -21,9 +21,10 @@ multiple citations, per-person notes and research checklists, search,
 ancestor/descendant tree view, a sibling display that distinguishes full,
 half, and step relationships, a relationship-review screen for cycles,
 impossible dates, duplicate marriages, and contradictory links, reusable
-repository and collection records a source can link to, GEDCOM
-import/export, undo/redo, backups, themes, and SVG tree export. The latest
-test run passed 137 tests with 1 ignored.
+repository and collection records a source can link to, prioritized
+research tasks with a cross-tree research queue, GEDCOM import/export,
+undo/redo, backups, themes, and SVG tree export. The latest test run passed
+140 tests with 1 ignored.
 
 The main limitations are structural: facts and citations are still relatively
 simple, dates and places are mostly free text, GEDCOM support is a focused
@@ -141,14 +142,14 @@ users can correct links without deleting either person or losing citations.
 
 - [x] Add repositories and collections, then connect sources to where a user
       found or accessed them.
-- [ ] Add reusable research tasks with person, family, place, and source links,
+- [x] Add reusable research tasks with person, family, place, and source links,
       status, priority, due date, and completion notes.
 - [ ] Attach images, documents, audio, and video as managed media records with
       captions, dates, people, places, and source links.
 - [ ] Provide thumbnails and a media viewer; warn before a linked file is
       moved or becomes unavailable.
 - [ ] Add transcription and document notes, keeping the original file intact.
-- [ ] Add a research queue for unresolved questions and conflicting evidence.
+- [x] Add a research queue for unresolved questions and conflicting evidence.
 
 **Exit criteria:** a user can follow a task to a source and attached document,
 record what it proves, and mark the question resolved with a traceable history.
@@ -245,8 +246,20 @@ it from anything that referenced it (the source, or the collection's
 repository) without deleting that record. GEDCOM export stops whenever a
 source has either link, the same guard pattern used for its other enriched
 metadata, until a REPO-record round-trip is built under Milestone 5.
-Remaining Milestone 4 items: reusable research tasks, media attachments with
-thumbnails and a viewer, transcription/document notes, and a research queue.
+
+The per-person research checklist (`research_item`, Milestone 1) now also
+carries a priority (High/Medium/Low), a due date, a place, an optional link
+to a second ("related") person, an optional source link, and a completion
+note filled in once an item is marked done (schema v20; the original
+text/done fields are unchanged). A new Research queue view lists every open
+item across the whole tree, sorted by priority then due date, with its own
+detail editor for those fields and a completed-items section that keeps each
+note; deleting a related person or source detaches the link rather than
+removing the item. GEDCOM has no concept of a research task, so none of this
+was ever exported and nothing new needed a guard.
+
+Remaining Milestone 4 items: media attachments with thumbnails, a viewer,
+and transcription/document notes.
 
 ## Scope boundary
 

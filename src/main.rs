@@ -115,6 +115,16 @@ struct EchelonApp {
     research_drafts: std::collections::HashMap<String, String>,
     editing_research: Option<String>,
     research_edit_text: String,
+    editing_research_details: Option<String>,
+    research_detail_priority: String,
+    research_detail_due_date: String,
+    research_detail_place: String,
+    research_detail_related_person: Option<String>,
+    research_detail_source_id: Option<String>,
+    research_detail_completion_note: String,
+    research_related_person_query: PersonPickerState,
+    research_source_query: String,
+    research_queue_show_done: bool,
     fact_kind: String,
     fact_value: String,
     fact_date: String,
@@ -143,6 +153,7 @@ enum MainView {
     Tree,
     RecentEdits,
     Review,
+    ResearchQueue,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,6 +330,16 @@ impl EchelonApp {
             research_drafts: std::collections::HashMap::new(),
             editing_research: None,
             research_edit_text: String::new(),
+            editing_research_details: None,
+            research_detail_priority: String::new(),
+            research_detail_due_date: String::new(),
+            research_detail_place: String::new(),
+            research_detail_related_person: None,
+            research_detail_source_id: None,
+            research_detail_completion_note: String::new(),
+            research_related_person_query: PersonPickerState::default(),
+            research_source_query: String::new(),
+            research_queue_show_done: false,
             fact_kind: "Birth".into(),
             fact_value: String::new(),
             fact_date: String::new(),
@@ -711,6 +732,297 @@ impl EchelonApp {
             self.select_person(id);
             self.set_view(MainView::Profile);
         }
+    }
+
+    fn draw_research_queue(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        let Some(store) = self.store.as_ref() else {
+            ui.label("Open a database to see its research queue.");
+            return;
+        };
+        let items = store.load_all_research_items().unwrap_or_default();
+        let sources = store.load_sources().unwrap_or_default();
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Research queue");
+            ui.label(
+                egui::RichText::new(
+                    "Every open research question across the whole tree, by priority and due \
+                     date. Add questions from a person's Research tab; set priority, a due \
+                     date, a place, a related person, or a source here.",
+                )
+                .color(pal.muted),
+            );
+        });
+        ui.add_space(12.0);
+        let (open, done): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| !item.done);
+        let mut navigate = None;
+        let mut toggle = None;
+        let mut save_details = None;
+        let mut save_note = None;
+        let mut remove = None;
+        if open.is_empty() {
+            card_frame(pal).show(ui, |ui| {
+                ui.label("No open research questions. Add one from a person's Research tab.");
+            });
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("research_queue_list")
+            .show(ui, |ui| {
+                for item in &open {
+                    self.draw_research_queue_item(
+                        ui,
+                        pal,
+                        item,
+                        &sources,
+                        &mut navigate,
+                        &mut toggle,
+                        &mut save_details,
+                        &mut save_note,
+                        &mut remove,
+                    );
+                    ui.add_space(8.0);
+                }
+                if !done.is_empty() {
+                    ui.add_space(6.0);
+                    ui.checkbox(
+                        &mut self.research_queue_show_done,
+                        format!(
+                            "Show {} completed item{}",
+                            done.len(),
+                            if done.len() == 1 { "" } else { "s" }
+                        ),
+                    );
+                    if self.research_queue_show_done {
+                        for item in &done {
+                            self.draw_research_queue_item(
+                                ui,
+                                pal,
+                                item,
+                                &sources,
+                                &mut navigate,
+                                &mut toggle,
+                                &mut save_details,
+                                &mut save_note,
+                                &mut remove,
+                            );
+                            ui.add_space(8.0);
+                        }
+                    }
+                }
+            });
+        if let Some(id) = navigate {
+            self.select_person(id);
+            self.set_view(MainView::Profile);
+        }
+        if let Some(store) = self.store.as_mut() {
+            if let Some((id, done)) = toggle {
+                match store.set_research_item_done(&id, done) {
+                    Ok(()) => {
+                        self.notice = if done {
+                            "Research item completed."
+                        } else {
+                            "Research item reopened."
+                        }
+                        .into()
+                    }
+                    Err(error) => self.notice = format!("Could not update research item: {error}"),
+                }
+            }
+            if let Some(id) = save_details {
+                match store.set_research_item_details(
+                    &id,
+                    Some(&self.research_detail_priority),
+                    Some(&self.research_detail_due_date),
+                    self.research_detail_related_person.as_deref(),
+                    Some(&self.research_detail_place),
+                    self.research_detail_source_id.as_deref(),
+                ) {
+                    Ok(()) => {
+                        self.editing_research_details = None;
+                        self.notice = "Research item updated.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not update research item: {error}"),
+                }
+            }
+            if let Some(id) = save_note {
+                let note = self.research_detail_completion_note.clone();
+                match store.set_research_item_completion_note(
+                    &id,
+                    Some(&note)
+                        .filter(|note| !note.trim().is_empty())
+                        .map(String::as_str),
+                ) {
+                    Ok(()) => self.notice = "Completion note saved.".into(),
+                    Err(error) => self.notice = format!("Could not save completion note: {error}"),
+                }
+            }
+            if let Some(id) = remove {
+                match store.delete_research_item(&id) {
+                    Ok(()) => {
+                        self.search_cache = None;
+                        self.notice = "Research item removed.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not remove research item: {error}"),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_research_queue_item(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: Palette,
+        item: &echelon::ResearchItem,
+        sources: &[echelon::Source],
+        navigate: &mut Option<String>,
+        toggle: &mut Option<(String, bool)>,
+        save_details: &mut Option<String>,
+        save_note: &mut Option<String>,
+        remove: &mut Option<String>,
+    ) {
+        let person_name = self
+            .people
+            .iter()
+            .find(|p| p.id == item.person)
+            .map(|p| p.name.as_str())
+            .unwrap_or("Unknown");
+        egui::Frame::new()
+            .fill(pal.card)
+            .corner_radius(8)
+            .inner_margin(16)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let mut done = item.done;
+                    if ui.checkbox(&mut done, "").changed() {
+                        *toggle = Some((item.id.clone(), done));
+                    }
+                    let text = egui::RichText::new(&item.text);
+                    ui.label(if item.done {
+                        text.strikethrough()
+                    } else {
+                        text
+                    });
+                    if let Some(priority) = item.priority.as_deref() {
+                        let color = match priority {
+                            "High" => pal.accent_deep,
+                            "Medium" => pal.accent,
+                            _ => pal.muted,
+                        };
+                        ui.label(egui::RichText::new(priority).small().color(color));
+                    }
+                    if let Some(due) = item.due_date.as_deref() {
+                        ui.label(egui::RichText::new(format!("due {due}")).small());
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.small("Person:");
+                    if ui.link(person_name).clicked() {
+                        *navigate = Some(item.person.clone());
+                    }
+                    if let Some(related_id) = item.related_person.as_deref() {
+                        let related_name = self
+                            .people
+                            .iter()
+                            .find(|p| p.id == related_id)
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("Unknown");
+                        ui.small("· Related:");
+                        if ui.link(related_name).clicked() {
+                            *navigate = Some(related_id.to_owned());
+                        }
+                    }
+                    if let Some(place) = item.place.as_deref() {
+                        if !place.trim().is_empty() {
+                            ui.small(format!("· {place}"));
+                        }
+                    }
+                    if let Some(source) = item
+                        .source_id
+                        .as_deref()
+                        .and_then(|id| sources.iter().find(|source| source.id == id))
+                    {
+                        ui.small(format!("· Source: {}", source.title));
+                    }
+                });
+                if item.done {
+                    if let Some(note) = item.completion_note.as_deref() {
+                        if !note.trim().is_empty() {
+                            ui.label(egui::RichText::new(note).italics().color(pal.muted));
+                        }
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.small_button("Edit details").clicked() {
+                        self.editing_research_details = Some(item.id.clone());
+                        self.research_detail_priority = item.priority.clone().unwrap_or_default();
+                        self.research_detail_due_date = item.due_date.clone().unwrap_or_default();
+                        self.research_detail_place = item.place.clone().unwrap_or_default();
+                        self.research_detail_related_person = item.related_person.clone();
+                        self.research_detail_source_id = item.source_id.clone();
+                        self.research_detail_completion_note =
+                            item.completion_note.clone().unwrap_or_default();
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        *remove = Some(item.id.clone());
+                    }
+                });
+                if self.editing_research_details.as_deref() == Some(item.id.as_str()) {
+                    ui.separator();
+                    priority_picker(
+                        ui,
+                        ("queue_priority", &item.id),
+                        &mut self.research_detail_priority,
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Due date");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.research_detail_due_date)
+                                .hint_text("YYYY-MM-DD (optional)"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Place");
+                        ui.add(egui::TextEdit::singleline(&mut self.research_detail_place));
+                    });
+                    let excluded = std::iter::once(item.person.as_str()).collect();
+                    person_picker(
+                        ui,
+                        ("queue_related_person", &item.id),
+                        &self.people,
+                        &excluded,
+                        &mut self.research_detail_related_person,
+                        &mut self.research_related_person_query,
+                    );
+                    source_picker(
+                        ui,
+                        ("queue_source", &item.id),
+                        sources,
+                        &mut self.research_detail_source_id,
+                        &mut self.research_source_query,
+                    );
+                    if item.done {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.research_detail_completion_note)
+                                .hint_text("Completion note")
+                                .desired_rows(2)
+                                .desired_width(ui.available_width()),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            *save_details = Some(item.id.clone());
+                            if item.done {
+                                *save_note = Some(item.id.clone());
+                            }
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            self.editing_research_details = None;
+                        }
+                    });
+                }
+            });
     }
 
     fn draw_backups(&mut self, ui: &mut egui::Ui) -> Option<std::path::PathBuf> {
@@ -4652,6 +4964,7 @@ impl EchelonApp {
                             MainView::Tree => "/ Family Tree / Tree view",
                             MainView::RecentEdits => "/ Family Tree / Recent edits",
                             MainView::Review => "/ Family Tree / Relationship review",
+                            MainView::ResearchQueue => "/ Family Tree / Research queue",
                         })
                         .color(pal.muted),
                     );
@@ -4921,6 +5234,7 @@ impl EchelonApp {
                         (MainView::Tree, "Tree view"),
                         (MainView::RecentEdits, "Recent edits"),
                         (MainView::Review, "Relationship review"),
+                        (MainView::ResearchQueue, "Research queue"),
                     ] {
                         if ui.selectable_label(self.view == view, label).clicked() {
                             self.set_view(view);
@@ -4934,6 +5248,8 @@ impl EchelonApp {
                     self.draw_recent_edits(ui, pal);
                 } else if self.view == MainView::Review {
                     self.draw_relationship_review(ui, pal);
+                } else if self.view == MainView::ResearchQueue {
+                    self.draw_research_queue(ui, pal);
                 } else if self.view == MainView::Tree {
                     self.draw_tree_view(ui, pal);
                 } else {
@@ -5210,6 +5526,35 @@ fn source_quality_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, quality: &
                         .clicked()
                     {
                         *quality = value.to_owned();
+                    }
+                }
+            });
+    });
+}
+
+fn priority_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, priority: &mut String) {
+    ui.horizontal(|ui| {
+        ui.label("Priority");
+        let selected = if priority.is_empty() {
+            "Unspecified"
+        } else {
+            priority.as_str()
+        };
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(priority.is_empty(), "Unspecified")
+                    .clicked()
+                {
+                    priority.clear();
+                }
+                for value in ["High", "Medium", "Low"] {
+                    if ui
+                        .selectable_label(priority.as_str() == value, value)
+                        .clicked()
+                    {
+                        *priority = value.to_owned();
                     }
                 }
             });
@@ -7790,6 +8135,161 @@ mod tests {
                 .any(|(label, _)| label == "Family History Library")
         );
         assert!(text.iter().any(|(label, _)| label == "1900 US Census"));
+    }
+
+    #[test]
+    fn research_queue_sorts_by_priority_and_edits_details_and_a_completion_note() {
+        fn labels(shape: &egui::epaint::Shape, output: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => output.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        labels(shape, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn frame(ctx: &egui::Context, app: &mut EchelonApp) -> Vec<(String, egui::Pos2)> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 2600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.draw_app(ui),
+            );
+            let mut text = Vec::new();
+            for shape in &output.shapes {
+                labels(&shape.shape, &mut text);
+            }
+            text
+        }
+        fn click(ctx: &egui::Context, app: &mut EchelonApp, pos: egui::Pos2) {
+            for pressed in [true, false] {
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1440.0, 2600.0),
+                        )),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ui| app.draw_app(ui),
+                );
+            }
+        }
+        fn find(text: &[(String, egui::Pos2)], label: &str) -> egui::Pos2 {
+            text.iter()
+                .rev()
+                .find(|(found, _)| found == label)
+                .unwrap_or_else(|| panic!("label {label:?} not found in {text:?}"))
+                .1
+        }
+        fn find_near(text: &[(String, egui::Pos2)], label: &str, near_y: f32) -> egui::Pos2 {
+            text.iter()
+                .filter(|(found, _)| found == label)
+                .min_by(|a, b| (a.1.y - near_y).abs().total_cmp(&(b.1.y - near_y).abs()))
+                .unwrap_or_else(|| panic!("label {label:?} not found in {text:?}"))
+                .1
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("queue.ech"));
+        app.new_name = "Alex".into();
+        app.save_person();
+        let alex = app.selected_id.clone().unwrap();
+        let store = app.store.as_mut().unwrap();
+        let low = store
+            .add_research_item(&alex, "Find Alex's birth record")
+            .unwrap();
+        let high = store
+            .add_research_item(&alex, "Confirm Alex's parents")
+            .unwrap();
+        store
+            .set_research_item_details(&low.id, Some("Low"), None, None, None, None)
+            .unwrap();
+        store
+            .set_research_item_details(&high.id, Some("High"), None, None, None, None)
+            .unwrap();
+
+        app.view = MainView::ResearchQueue;
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Palette::default_theme());
+
+        // High priority is listed before Low.
+        let text = frame(&ctx, &mut app);
+        let high_pos = find(&text, "Confirm Alex's parents");
+        let low_pos = find(&text, "Find Alex's birth record");
+        assert!(high_pos.y < low_pos.y);
+
+        // Edit the high-priority item's due date and place.
+        click(&ctx, &mut app, find_near(&text, "Edit details", high_pos.y));
+        assert_eq!(
+            app.editing_research_details.as_deref(),
+            Some(high.id.as_str())
+        );
+        app.research_detail_due_date = "2027-02-01".into();
+        app.research_detail_place = "County archive".into();
+        let text = frame(&ctx, &mut app);
+        click(&ctx, &mut app, find(&text, "Save"));
+        assert_eq!(app.editing_research_details, None);
+        let reloaded = app
+            .store
+            .as_ref()
+            .unwrap()
+            .load_research_items(&alex)
+            .unwrap();
+        let updated = reloaded.iter().find(|item| item.id == high.id).unwrap();
+        assert_eq!(updated.due_date.as_deref(), Some("2027-02-01"));
+        assert_eq!(updated.place.as_deref(), Some("County archive"));
+
+        // Completing the item, then recording a completion note from the queue.
+        app.store
+            .as_mut()
+            .unwrap()
+            .set_research_item_done(&high.id, true)
+            .unwrap();
+        let text = frame(&ctx, &mut app);
+        click(&ctx, &mut app, find(&text, "Show 1 completed item"));
+        for _ in 0..10 {
+            frame(&ctx, &mut app);
+        }
+        let text = frame(&ctx, &mut app);
+        let completed_pos = find(&text, "Confirm Alex's parents");
+        click(
+            &ctx,
+            &mut app,
+            find_near(&text, "Edit details", completed_pos.y),
+        );
+        app.research_detail_completion_note = "Found the record at the county archive.".into();
+        let text = frame(&ctx, &mut app);
+        click(&ctx, &mut app, find(&text, "Save"));
+        let reloaded = app
+            .store
+            .as_ref()
+            .unwrap()
+            .load_research_items(&alex)
+            .unwrap();
+        let updated = reloaded.iter().find(|item| item.id == high.id).unwrap();
+        assert_eq!(
+            updated.completion_note.as_deref(),
+            Some("Found the record at the county archive.")
+        );
     }
 
     #[test]

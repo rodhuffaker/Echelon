@@ -68,6 +68,24 @@ pub struct Collection {
     pub description: Option<String>,
 }
 
+/// An image, document, audio, or video file managed by reference. The file at
+/// `path` is never copied, moved, or edited by Echelon; `notes` holds a
+/// transcription or description kept alongside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Media {
+    pub id: String,
+    pub path: String,
+    /// Image, Document, Audio, or Video.
+    pub kind: String,
+    pub caption: Option<String>,
+    pub media_date: Option<String>,
+    pub place: Option<String>,
+    pub source_id: Option<String>,
+    pub notes: Option<String>,
+    /// People this media shows or concerns, most recently linked first.
+    pub people: Vec<String>,
+}
+
 /// A dated/placed life event attached to one person, optionally to a second
 /// (`partner`, used for marriages), and optionally citing a `source`.
 #[derive(Clone, Debug)]
@@ -91,6 +109,16 @@ pub struct ResearchItem {
     pub person: String,
     pub text: String,
     pub done: bool,
+    /// Low, Medium, or High; `None` means not set.
+    pub priority: Option<String>,
+    pub due_date: Option<String>,
+    /// Filled in when the item is marked done, explaining what was found.
+    pub completion_note: Option<String>,
+    /// A second person this question concerns, such as a disputed parent or
+    /// spouse, kept alongside `person` rather than replacing it.
+    pub related_person: Option<String>,
+    pub place: Option<String>,
+    pub source_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

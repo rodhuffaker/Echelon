@@ -10,6 +10,14 @@
   `fact_place` table creation is likewise idempotent.
 
 ### Added
+- Research checklist items now carry a priority (High/Medium/Low), a due
+  date, a place, an optional link to a second ("related") person, an
+  optional source link, and a completion note filled in once marked done.
+  A new Research queue view (alongside Relationship review) lists every
+  open item across the whole tree, sorted by priority then due date, with a
+  detail editor for those fields and a collapsible completed-items section.
+  Schema v20 adds the columns; deleting the related person or source
+  detaches the link rather than removing the item.
 - Reusable Repository (name, address, URL, contact, notes) and Collection
   (an optional repository link, name, description) records, managed from a
   "Repositories & collections" section on the Sources tab. A source can link

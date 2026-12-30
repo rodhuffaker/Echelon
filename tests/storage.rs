@@ -753,6 +753,122 @@ fn repository_and_collection_names_cannot_be_blank() {
 }
 
 #[test]
+fn research_items_carry_priority_due_date_place_and_links_and_the_queue_sees_everyone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("research.ech")).unwrap();
+    let alex = store.add_person("Alex", None).unwrap();
+    let blair = store.add_person("Blair", None).unwrap();
+    let source = store.add_source("Census index", None).unwrap();
+
+    let item = store
+        .add_research_item(&alex.id, "Confirm Alex and Blair are siblings")
+        .unwrap();
+    assert_eq!(item.priority, None);
+    store
+        .set_research_item_details(
+            &item.id,
+            Some("High"),
+            Some("2027-01-15"),
+            Some(&blair.id),
+            Some("County courthouse"),
+            Some(&source.id),
+        )
+        .unwrap();
+    let reloaded = store
+        .load_research_items(&alex.id)
+        .unwrap()
+        .into_iter()
+        .find(|loaded| loaded.id == item.id)
+        .unwrap();
+    assert_eq!(reloaded.priority.as_deref(), Some("High"));
+    assert_eq!(reloaded.due_date.as_deref(), Some("2027-01-15"));
+    assert_eq!(reloaded.related_person.as_deref(), Some(blair.id.as_str()));
+    assert_eq!(reloaded.place.as_deref(), Some("County courthouse"));
+    assert_eq!(reloaded.source_id.as_deref(), Some(source.id.as_str()));
+
+    // A second item for Blair, lower priority, shows up in the global queue too.
+    let second = store
+        .add_research_item(&blair.id, "Find Blair's birth record")
+        .unwrap();
+    store
+        .set_research_item_details(&second.id, Some("Low"), None, None, None, None)
+        .unwrap();
+    let queue = store.load_all_research_items().unwrap();
+    assert_eq!(queue.len(), 2);
+    // High priority sorts before Low among open items.
+    assert_eq!(queue[0].id, item.id);
+    assert_eq!(queue[1].id, second.id);
+
+    // Completing an item records a note and drops it to the end of the queue.
+    store.set_research_item_done(&item.id, true).unwrap();
+    store
+        .set_research_item_completion_note(&item.id, Some("Found a joint household record."))
+        .unwrap();
+    let queue = store.load_all_research_items().unwrap();
+    assert_eq!(queue[0].id, second.id);
+    assert_eq!(queue[1].id, item.id);
+    assert!(queue[1].done);
+    assert_eq!(
+        queue[1].completion_note.as_deref(),
+        Some("Found a joint household record.")
+    );
+
+    // Undo reverts the completion note and the detail update as separate steps.
+    store.undo().unwrap();
+    let reloaded = store.load_all_research_items().unwrap();
+    assert_eq!(
+        reloaded
+            .iter()
+            .find(|r| r.id == item.id)
+            .unwrap()
+            .completion_note,
+        None
+    );
+    assert!(reloaded.iter().find(|r| r.id == item.id).unwrap().done);
+}
+
+#[test]
+fn deleting_the_related_person_or_source_detaches_but_keeps_the_research_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("research-detach.ech")).unwrap();
+    let alex = store.add_person("Alex", None).unwrap();
+    let blair = store.add_person("Blair", None).unwrap();
+    let source = store.add_source("Census index", None).unwrap();
+    let item = store
+        .add_research_item(&alex.id, "Confirm Alex and Blair are siblings")
+        .unwrap();
+    store
+        .set_research_item_details(
+            &item.id,
+            None,
+            None,
+            Some(&blair.id),
+            None,
+            Some(&source.id),
+        )
+        .unwrap();
+
+    store.delete_person(&blair.id).unwrap();
+    let reloaded = store
+        .load_research_items(&alex.id)
+        .unwrap()
+        .into_iter()
+        .find(|loaded| loaded.id == item.id)
+        .unwrap();
+    assert_eq!(reloaded.related_person, None);
+    assert_eq!(reloaded.text, "Confirm Alex and Blair are siblings");
+
+    store.delete_source(&source.id).unwrap();
+    let reloaded = store
+        .load_research_items(&alex.id)
+        .unwrap()
+        .into_iter()
+        .find(|loaded| loaded.id == item.id)
+        .unwrap();
+    assert_eq!(reloaded.source_id, None);
+}
+
+#[test]
 fn deleting_source_keeps_events_but_clears_citation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("src.ech");
@@ -1012,7 +1128,7 @@ fn stale_schema_version_with_new_columns_upgrades_without_losing_profile_data() 
     let version: i64 = raw
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
     store.undo().unwrap();
     assert!(store.load_research_items(&person.id).unwrap().is_empty());
 }
@@ -1073,7 +1189,7 @@ fn schema_v3_v7_and_v8_databases_upgrade_and_remain_reopenable() {
         let actual: i64 = raw
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(actual, 19);
+        assert_eq!(actual, 20);
     }
 }
 

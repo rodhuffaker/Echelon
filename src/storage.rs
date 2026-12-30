@@ -56,7 +56,7 @@ impl Store {
         check.prepare("SELECT id, name, birth_place FROM person LIMIT 0")?;
         check.prepare("SELECT parent_id, child_id FROM parent_child LIMIT 0")?;
         let version: i64 = check.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 19 {
+        if version > 20 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
@@ -72,13 +72,13 @@ impl Store {
         }
         let connection = Connection::open(path)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 19 {
+        if version > 20 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
         }
         // Preserve the original file before any schema upgrade.
-        if version < 19 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
+        if version < 20 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
             crate::safety::create_backup(&connection, path)?;
         }
         connection.execute_batch(
@@ -473,6 +473,52 @@ impl Store {
                 Err(error)
             })?;
         }
+        if version < 20 {
+            (|| -> rusqlite::Result<()> {
+                connection.execute_batch("BEGIN IMMEDIATE;")?;
+                ensure_column(
+                    &connection,
+                    "research_item",
+                    "priority",
+                    "ALTER TABLE research_item ADD COLUMN priority TEXT;",
+                )?;
+                ensure_column(
+                    &connection,
+                    "research_item",
+                    "due_date",
+                    "ALTER TABLE research_item ADD COLUMN due_date TEXT;",
+                )?;
+                ensure_column(
+                    &connection,
+                    "research_item",
+                    "completion_note",
+                    "ALTER TABLE research_item ADD COLUMN completion_note TEXT;",
+                )?;
+                ensure_column(
+                    &connection,
+                    "research_item",
+                    "related_person_id",
+                    "ALTER TABLE research_item ADD COLUMN related_person_id INTEGER REFERENCES person(id);",
+                )?;
+                ensure_column(
+                    &connection,
+                    "research_item",
+                    "place",
+                    "ALTER TABLE research_item ADD COLUMN place TEXT;",
+                )?;
+                ensure_column(
+                    &connection,
+                    "research_item",
+                    "source_id",
+                    "ALTER TABLE research_item ADD COLUMN source_id INTEGER REFERENCES source(id);",
+                )?;
+                connection.execute_batch("PRAGMA user_version = 20; COMMIT;")
+            })()
+            .or_else(|error| {
+                let _ = connection.execute_batch("ROLLBACK;");
+                Err(error)
+            })?;
+        }
         crate::safety::initialize_history(&connection)?;
         let mut store = Self {
             connection,
@@ -575,6 +621,10 @@ impl Store {
                 params![db_id],
             )?;
             tx.execute("DELETE FROM alias WHERE person_id = ?1", params![db_id])?;
+            tx.execute(
+                "UPDATE research_item SET related_person_id = NULL WHERE related_person_id = ?1",
+                params![db_id],
+            )?;
             let removed = tx.execute("DELETE FROM person WHERE id = ?1", params![db_id])?;
             if removed != 1 {
                 // Dropping `tx` without commit rolls back the link/alias deletes.
@@ -819,19 +869,44 @@ impl Store {
         })
     }
 
+    fn research_item_from_row(row: &rusqlite::Row) -> rusqlite::Result<ResearchItem> {
+        Ok(ResearchItem {
+            id: format!("R{}", row.get::<_, i64>(0)?),
+            person: format!("I{}", row.get::<_, i64>(1)?),
+            text: row.get(2)?,
+            done: row.get::<_, i64>(3)? != 0,
+            priority: row.get(4)?,
+            due_date: row.get(5)?,
+            completion_note: row.get(6)?,
+            related_person: row.get::<_, Option<i64>>(7)?.map(|id| format!("I{id}")),
+            place: row.get(8)?,
+            source_id: row.get::<_, Option<i64>>(9)?.map(|id| format!("S{id}")),
+        })
+    }
+
+    const RESEARCH_ITEM_COLUMNS: &'static str = "id, person_id, text, done, priority, due_date, \
+        completion_note, related_person_id, place, source_id";
+
     pub fn load_research_items(&self, person: &str) -> rusqlite::Result<Vec<ResearchItem>> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, person_id, text, done FROM research_item WHERE person_id=?1 ORDER BY done, id",
-        )?;
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {} FROM research_item WHERE person_id=?1 ORDER BY done, id",
+            Self::RESEARCH_ITEM_COLUMNS
+        ))?;
         statement
-            .query_map([parse_id(person)?], |row| {
-                Ok(ResearchItem {
-                    id: format!("R{}", row.get::<_, i64>(0)?),
-                    person: format!("I{}", row.get::<_, i64>(1)?),
-                    text: row.get(2)?,
-                    done: row.get::<_, i64>(3)? != 0,
-                })
-            })?
+            .query_map([parse_id(person)?], Self::research_item_from_row)?
+            .collect()
+    }
+
+    /// All research items across every person, for the research queue.
+    pub fn load_all_research_items(&self) -> rusqlite::Result<Vec<ResearchItem>> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {} FROM research_item ORDER BY done, \
+             CASE priority WHEN 'High' THEN 0 WHEN 'Medium' THEN 1 WHEN 'Low' THEN 2 ELSE 3 END, \
+             CASE WHEN due_date IS NULL OR trim(due_date) = '' THEN 1 ELSE 0 END, due_date, id",
+            Self::RESEARCH_ITEM_COLUMNS
+        ))?;
+        statement
+            .query_map([], Self::research_item_from_row)?
             .collect()
     }
 
@@ -856,6 +931,12 @@ impl Store {
                 person: person.to_owned(),
                 text: text.to_owned(),
                 done: false,
+                priority: None,
+                due_date: None,
+                completion_note: None,
+                related_person: None,
+                place: None,
+                source_id: None,
             })
         })
     }
@@ -878,6 +959,61 @@ impl Store {
                 Ok(())
             },
         )
+    }
+
+    pub fn set_research_item_completion_note(
+        &mut self,
+        id: &str,
+        note: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let note = note.map(str::trim).filter(|note| !note.is_empty());
+        self.edit("Set research completion note", |store| {
+            let changed = store.connection.execute(
+                "UPDATE research_item SET completion_note=?1 WHERE id=?2",
+                params![note, parse_prefixed(id, 'R')?],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_research_item_details(
+        &mut self,
+        id: &str,
+        priority: Option<&str>,
+        due_date: Option<&str>,
+        related_person: Option<&str>,
+        place: Option<&str>,
+        source_id: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let priority = priority.map(str::trim).filter(|value| !value.is_empty());
+        let due_date = due_date.map(str::trim).filter(|value| !value.is_empty());
+        let place = place.map(str::trim).filter(|value| !value.is_empty());
+        let related_person = related_person
+            .map(|id| parse_prefixed(id, 'I'))
+            .transpose()?;
+        let source_id = source_id.map(|id| parse_prefixed(id, 'S')).transpose()?;
+        self.edit("Update research item details", |store| {
+            let changed = store.connection.execute(
+                "UPDATE research_item SET priority=?1, due_date=?2, related_person_id=?3, \
+                 place=?4, source_id=?5 WHERE id=?6",
+                params![
+                    priority,
+                    due_date,
+                    related_person,
+                    place,
+                    source_id,
+                    parse_prefixed(id, 'R')?
+                ],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
     }
 
     pub fn update_research_item(&mut self, id: &str, text: &str) -> rusqlite::Result<()> {
@@ -1726,6 +1862,10 @@ impl Store {
             let tx = store.connection.savepoint()?;
             tx.execute(
                 "UPDATE event SET source_id = NULL WHERE source_id = ?1",
+                params![db_id],
+            )?;
+            tx.execute(
+                "UPDATE research_item SET source_id = NULL WHERE source_id = ?1",
                 params![db_id],
             )?;
             let removed = tx.execute("DELETE FROM source WHERE id = ?1", params![db_id])?;
