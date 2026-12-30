@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+- Schema upgrades to v11–v13 (source metadata, fact status, date qualifier)
+  no longer fail with a "duplicate column" error when a database's recorded
+  `user_version` lags behind columns it already has. Those steps now check
+  for an existing column first, matching the v7/v8 upgrades; the v14 upgrade's
+  `fact_place` table creation is likewise idempotent.
+
 ### Added
 - A Facts profile tab for separate claims with raw date/place text, notes, and
   multiple source citations. Fact records are searchable and undoable; schema

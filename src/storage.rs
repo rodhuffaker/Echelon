@@ -22,6 +22,27 @@ pub struct Store {
     pub(crate) history: Vec<HistoryEntry>,
 }
 
+/// Adds a column during a migration only if it is not already present, so a
+/// database whose `user_version` lags behind its actual columns (for example
+/// a prior upgrade that applied the column but failed before recording the
+/// new version) can still be migrated without an "duplicate column" error.
+fn ensure_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    add_column_sql: &str,
+) -> rusqlite::Result<()> {
+    let exists: bool = connection.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"),
+        [column],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        connection.execute_batch(add_column_sql)?;
+    }
+    Ok(())
+}
+
 impl Store {
     /// Open only a recognizable Echelon database; never create one by typo.
     pub fn open_existing(path: &Path) -> rusqlite::Result<Self> {
@@ -229,57 +250,65 @@ impl Store {
                 })?;
         }
         if version < 11 {
-            connection
-                .execute_batch(
-                    "BEGIN IMMEDIATE;
-                 ALTER TABLE source ADD COLUMN source_type TEXT;
-                 ALTER TABLE source ADD COLUMN creator TEXT;
-                 ALTER TABLE source ADD COLUMN publication TEXT;
-                 ALTER TABLE source ADD COLUMN repository TEXT;
-                 ALTER TABLE source ADD COLUMN source_date TEXT;
-                 ALTER TABLE source ADD COLUMN transcription TEXT;
-                 ALTER TABLE source ADD COLUMN research_notes TEXT;
-                 PRAGMA user_version = 11;
-                 COMMIT;",
-                )
-                .or_else(|error| {
-                    let _ = connection.execute_batch("ROLLBACK;");
-                    Err(error)
-                })?;
+            (|| -> rusqlite::Result<()> {
+                connection.execute_batch("BEGIN IMMEDIATE;")?;
+                for (column, add_sql) in [
+                    ("source_type", "ALTER TABLE source ADD COLUMN source_type TEXT;"),
+                    ("creator", "ALTER TABLE source ADD COLUMN creator TEXT;"),
+                    ("publication", "ALTER TABLE source ADD COLUMN publication TEXT;"),
+                    ("repository", "ALTER TABLE source ADD COLUMN repository TEXT;"),
+                    ("source_date", "ALTER TABLE source ADD COLUMN source_date TEXT;"),
+                    ("transcription", "ALTER TABLE source ADD COLUMN transcription TEXT;"),
+                    ("research_notes", "ALTER TABLE source ADD COLUMN research_notes TEXT;"),
+                ] {
+                    ensure_column(&connection, "source", column, add_sql)?;
+                }
+                connection.execute_batch("PRAGMA user_version = 11; COMMIT;")
+            })()
+            .or_else(|error| {
+                let _ = connection.execute_batch("ROLLBACK;");
+                Err(error)
+            })?;
         }
         if version < 12 {
-            connection
-                .execute_batch(
-                    "BEGIN IMMEDIATE;
-                 ALTER TABLE fact ADD COLUMN status TEXT NOT NULL DEFAULT 'Working'
-                    CHECK (status IN ('Working','Supported','Disputed','Rejected'));
-                 PRAGMA user_version = 12;
-                 COMMIT;",
-                )
-                .or_else(|error| {
-                    let _ = connection.execute_batch("ROLLBACK;");
-                    Err(error)
-                })?;
+            (|| -> rusqlite::Result<()> {
+                connection.execute_batch("BEGIN IMMEDIATE;")?;
+                ensure_column(
+                    &connection,
+                    "fact",
+                    "status",
+                    "ALTER TABLE fact ADD COLUMN status TEXT NOT NULL DEFAULT 'Working'
+                        CHECK (status IN ('Working','Supported','Disputed','Rejected'));",
+                )?;
+                connection.execute_batch("PRAGMA user_version = 12; COMMIT;")
+            })()
+            .or_else(|error| {
+                let _ = connection.execute_batch("ROLLBACK;");
+                Err(error)
+            })?;
         }
         if version < 13 {
-            connection
-                .execute_batch(
-                    "BEGIN IMMEDIATE;
-                 ALTER TABLE fact ADD COLUMN date_qualifier TEXT NOT NULL DEFAULT 'Exact'
-                    CHECK (date_qualifier IN ('Exact','About','Before','After','Between','Year only'));
-                 PRAGMA user_version = 13;
-                 COMMIT;",
-                )
-                .or_else(|error| {
-                    let _ = connection.execute_batch("ROLLBACK;");
-                    Err(error)
-                })?;
+            (|| -> rusqlite::Result<()> {
+                connection.execute_batch("BEGIN IMMEDIATE;")?;
+                ensure_column(
+                    &connection,
+                    "fact",
+                    "date_qualifier",
+                    "ALTER TABLE fact ADD COLUMN date_qualifier TEXT NOT NULL DEFAULT 'Exact'
+                        CHECK (date_qualifier IN ('Exact','About','Before','After','Between','Year only'));",
+                )?;
+                connection.execute_batch("PRAGMA user_version = 13; COMMIT;")
+            })()
+            .or_else(|error| {
+                let _ = connection.execute_batch("ROLLBACK;");
+                Err(error)
+            })?;
         }
         if version < 14 {
             connection
                 .execute_batch(
                     "BEGIN IMMEDIATE;
-                 CREATE TABLE fact_place (
+                 CREATE TABLE IF NOT EXISTS fact_place (
                     fact_id INTEGER PRIMARY KEY REFERENCES fact(id) ON DELETE CASCADE,
                     locality TEXT,
                     region TEXT,
