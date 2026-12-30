@@ -1432,20 +1432,15 @@ impl EchelonApp {
         let sources = store
             .load_sources()
             .map_err(|error| format!("Cannot load sources: {error}"))?;
-        let fact_count = self
+        let facts = self
             .people
             .iter()
-            .try_fold(0usize, |count, person| {
-                store
-                    .load_facts(&person.id)
-                    .map(|facts| count + facts.len())
-            })
-            .map_err(|error| format!("Cannot check facts before export: {error}"))?;
-        if fact_count > 0 {
-            return Err(format!(
-                "GEDCOM export stopped: the current export path cannot preserve {fact_count} fact record(s) and their citations. The database was not changed."
-            ));
-        }
+            .map(|person| store.load_facts(&person.id))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Cannot load facts: {error}"))?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
         let enriched_source_count = sources
             .iter()
             .filter(|source| {
@@ -1499,6 +1494,7 @@ impl EchelonApp {
             &events,
             &sources,
             &relationship_types,
+            &facts,
         );
         std::fs::write(path, text).map_err(|error| format!("Cannot write file: {error}"))?;
         self.notice = format!(
@@ -9323,6 +9319,72 @@ mod tests {
             "{error}"
         );
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn gedcom_export_and_import_round_trip_a_fact_with_citations_and_structured_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fact.ech");
+        let mut app = EchelonApp::open(&path);
+        app.new_name = "Carpenter".into();
+        app.save_person();
+        let person = app.selected_id.clone().unwrap();
+        let store = app.store.as_mut().unwrap();
+        let source = store.add_source("1920 Census", None).unwrap();
+        let fact = store
+            .add_fact_with_place_details(
+                &person,
+                "Occupation",
+                Some("Carpenter"),
+                Some("1920"),
+                "Exact",
+                Some("Leeds, England"),
+                Some(&echelon::StructuredPlace {
+                    locality: Some("Leeds".into()),
+                    region: Some("Yorkshire".into()),
+                    country: Some("England".into()),
+                    latitude: Some(53.8),
+                    longitude: Some(-1.55),
+                }),
+                Some("From the census"),
+                "Supported",
+                Some(&source.id),
+                Some("page 12"),
+            )
+            .unwrap();
+        store
+            .add_source("Parish register", None)
+            .map(|second| store.add_fact_citation(&fact.id, &second.id, Some("entry 4")))
+            .unwrap()
+            .unwrap();
+        let target = dir.path().join("fact.ged");
+        app.export_gedcom_file(&target).unwrap();
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains("1 FACT Carpenter"), "{text}");
+        assert!(text.contains("3 _LOCALITY Leeds"), "{text}");
+
+        let tree = echelon::gedcom::parse(&text).unwrap();
+        let reimported = dir.path().join("fact-reimport.ech");
+        let mut app2 = EchelonApp::open(&reimported);
+        app2.store.as_mut().unwrap().import_gedcom(&tree).unwrap();
+        let people = app2.store.as_ref().unwrap().load_people().unwrap();
+        let reimported_person = people.iter().find(|p| p.name == "Carpenter").unwrap();
+        let facts = app2
+            .store
+            .as_ref()
+            .unwrap()
+            .load_facts(&reimported_person.id)
+            .unwrap();
+        assert_eq!(facts.len(), 1);
+        let fact = &facts[0];
+        assert_eq!(fact.kind, "Occupation");
+        assert_eq!(fact.value.as_deref(), Some("Carpenter"));
+        assert_eq!(fact.place.as_deref(), Some("Leeds, England"));
+        assert_eq!(fact.status, "Supported");
+        let place = fact.structured_place.as_ref().unwrap();
+        assert_eq!(place.locality.as_deref(), Some("Leeds"));
+        assert_eq!(place.latitude, Some(53.8));
+        assert_eq!(fact.citations.len(), 2);
     }
 
     #[test]

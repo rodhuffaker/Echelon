@@ -16,7 +16,7 @@ pub struct GedcomPerson {
 }
 
 /// The parsed tree: people, `(parent_xref, child_xref)` links, and marriages.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct GedcomTree {
     pub people: Vec<GedcomPerson>,
     pub links: Vec<(String, String)>,
@@ -27,6 +27,30 @@ pub struct GedcomTree {
     pub marriages: Vec<GedcomMarriage>,
     pub events: Vec<GedcomEvent>,
     pub sources: Vec<GedcomSource>,
+    pub facts: Vec<GedcomFact>,
+}
+
+/// A generic claim parsed from a GEDCOM individual attribute (OCCU, RELI,
+/// the catch-all FACT, …), kept distinct from `GedcomEvent`: a fact can cite
+/// more than one source and carries Echelon's own evidence status.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct GedcomFact {
+    pub person: String,
+    pub kind: String,
+    pub value: Option<String>,
+    pub date: Option<String>,
+    pub place: Option<String>,
+    pub locality: Option<String>,
+    pub region: Option<String>,
+    pub country: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub note: Option<String>,
+    /// Echelon's evidence status (Working/Supported/Disputed/Rejected),
+    /// written and read back via a non-standard `_STATUS` tag.
+    pub status: Option<String>,
+    /// `(source_xref, page_detail)` for each citation.
+    pub sources: Vec<(String, Option<String>)>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -129,7 +153,28 @@ enum Event {
     Birth,
     Death,
     Other(usize),
+    Fact(usize),
 }
+
+/// GEDCOM individual-attribute tags recognized as Echelon facts on import,
+/// mapped to a readable kind label. Export always uses the generic FACT tag
+/// (see `write_with_data`) so an arbitrary free-text kind round-trips
+/// exactly; this table only helps when reading a third-party file.
+const KNOWN_FACT_TAGS: [(&str, &str); 13] = [
+    ("OCCU", "Occupation"),
+    ("RELI", "Religion"),
+    ("EDUC", "Education"),
+    ("NATI", "Nationality"),
+    ("RESI", "Residence"),
+    ("TITL", "Title"),
+    ("CAST", "Caste"),
+    ("DSCR", "Description"),
+    ("IDNO", "ID number"),
+    ("NCHI", "Number of children"),
+    ("NMR", "Number of marriages"),
+    ("PROP", "Property"),
+    ("SSN", "Social security number"),
+];
 
 /// Parse GEDCOM text into a tree of people and links.
 pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
@@ -137,6 +182,7 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
     let mut links: Vec<(String, String)> = Vec::new();
     let mut marriages = Vec::new();
     let mut events: Vec<GedcomEvent> = Vec::new();
+    let mut facts: Vec<GedcomFact> = Vec::new();
     let mut marriage_date = None;
     let mut marriage_place = None;
     let mut marriage_source = None;
@@ -266,6 +312,29 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                         .or_else(|| line.value.map(|v| v.trim_matches('@').to_owned()));
                 }
                 (1, "FAMS" | "NOTE" | "CHAN" | "RFN" | "RIN" | "SOUR") => event = Event::None,
+                (1, "FACT") => {
+                    facts.push(GedcomFact {
+                        person: person.xref.clone(),
+                        kind: "Fact".to_owned(),
+                        value: line.value.map(str::to_owned),
+                        ..Default::default()
+                    });
+                    event = Event::Fact(facts.len() - 1);
+                }
+                (1, tag) if KNOWN_FACT_TAGS.iter().any(|(known, _)| *known == tag) => {
+                    let kind = KNOWN_FACT_TAGS
+                        .iter()
+                        .find(|(known, _)| *known == tag)
+                        .map(|(_, label)| *label)
+                        .unwrap_or("Fact");
+                    facts.push(GedcomFact {
+                        person: person.xref.clone(),
+                        kind: kind.to_owned(),
+                        value: line.value.map(str::to_owned),
+                        ..Default::default()
+                    });
+                    event = Event::Fact(facts.len() - 1);
+                }
                 (1, tag) => {
                     let kind = if tag == "EVEN" { "Event" } else { tag };
                     events.push(GedcomEvent {
@@ -279,25 +348,86 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                     Event::Birth => person.birth_date = line.value.map(str::to_owned),
                     Event::Death => person.death_date = line.value.map(str::to_owned),
                     Event::Other(index) => events[index].date = line.value.map(str::to_owned),
+                    Event::Fact(index) => facts[index].date = line.value.map(str::to_owned),
                     Event::None => {}
                 },
                 (2, "PLAC") => match event {
                     Event::Birth => person.birth_place = line.value.map(str::to_owned),
                     Event::Death => person.death_place = line.value.map(str::to_owned),
                     Event::Other(index) => events[index].place = line.value.map(str::to_owned),
+                    Event::Fact(index) => facts[index].place = line.value.map(str::to_owned),
                     Event::None => {}
                 },
-                (2, "TYPE") => {
-                    if let Event::Other(index) = event {
+                (2, "TYPE") => match event {
+                    Event::Other(index) => {
                         events[index].kind = line.value.unwrap_or("Event").to_owned();
+                    }
+                    Event::Fact(index) => {
+                        facts[index].kind = line.value.unwrap_or("Fact").to_owned();
+                    }
+                    _ => {}
+                },
+                (2, "NOTE") => {
+                    if let Event::Fact(index) = event {
+                        facts[index].note = line.value.map(str::to_owned);
+                    }
+                }
+                (2, "_STATUS") => {
+                    if let Event::Fact(index) = event {
+                        facts[index].status = line.value.map(str::to_owned);
                     }
                 }
                 (2, "SOUR") => {
-                    if let Event::Other(index) = event {
-                        events[index].source = line
-                            .xref
-                            .map(str::to_owned)
-                            .or_else(|| line.value.map(|value| value.trim_matches('@').to_owned()));
+                    match event {
+                        Event::Other(index) => {
+                            events[index].source = line.xref.map(str::to_owned).or_else(|| {
+                                line.value.map(|value| value.trim_matches('@').to_owned())
+                            });
+                        }
+                        Event::Fact(index) => {
+                            if let Some(xref) = line.xref.map(str::to_owned).or_else(|| {
+                                line.value.map(|value| value.trim_matches('@').to_owned())
+                            }) {
+                                facts[index].sources.push((xref, None));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                (3, "PAGE") => {
+                    if let Event::Fact(index) = event {
+                        if let Some(last) = facts[index].sources.last_mut() {
+                            last.1 = line.value.map(str::to_owned);
+                        }
+                    }
+                }
+                (3, "_LOCALITY") => {
+                    if let Event::Fact(index) = event {
+                        facts[index].locality = line.value.map(str::to_owned);
+                    }
+                }
+                (3, "_REGION") => {
+                    if let Event::Fact(index) = event {
+                        facts[index].region = line.value.map(str::to_owned);
+                    }
+                }
+                (3, "_COUNTRY") => {
+                    if let Event::Fact(index) = event {
+                        facts[index].country = line.value.map(str::to_owned);
+                    }
+                }
+                (4, "LATI") => {
+                    if let Event::Fact(index) = event {
+                        facts[index].latitude = line
+                            .value
+                            .and_then(|v| v.trim_start_matches(['N', 'S']).parse().ok());
+                    }
+                }
+                (4, "LONG") => {
+                    if let Event::Fact(index) = event {
+                        facts[index].longitude = line
+                            .value
+                            .and_then(|v| v.trim_start_matches(['E', 'W']).parse().ok());
                     }
                 }
                 (2, "ASSO") => {
@@ -417,6 +547,7 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
         marriages,
         events,
         sources,
+        facts,
     })
 }
 
@@ -481,6 +612,19 @@ pub fn normalize_relationship_type(value: &str) -> &'static str {
     }
 }
 
+/// Matches a GEDCOM `_STATUS` value (or an imported fact status) against
+/// Echelon's fixed set, case-insensitively; anything unrecognized or missing
+/// becomes "Working" rather than silently dropping the fact.
+pub fn normalize_fact_status(value: &str) -> &'static str {
+    let lower = value.trim().to_lowercase();
+    match lower.as_str() {
+        "supported" => "Supported",
+        "disputed" => "Disputed",
+        "rejected" => "Rejected",
+        _ => "Working",
+    }
+}
+
 /// The PEDI value to write for a relationship type; `None` for the default
 /// Biological case, which GEDCOM readers already assume absent a PEDI tag.
 fn gedcom_pedi(relationship_type: &str) -> Option<&'static str> {
@@ -541,10 +685,10 @@ pub fn write_with_marriages(
     links: &[(String, String)],
     marriages: &[crate::Event],
 ) -> String {
-    write_with_data(people, links, marriages, &[], &[], &[])
+    write_with_data(people, links, marriages, &[], &[], &[], &[])
 }
 
-/// Serialize people, relationships, life events, and source citations.
+/// Serialize people, relationships, life events, source citations, and facts.
 ///
 /// `relationship_types` is `(parent_id, child_id, type)`; a pair not listed
 /// is written as the default Biological (no PEDI tag). When a child has more
@@ -552,6 +696,11 @@ pub fn write_with_marriages(
 /// one-PEDI-per-FAMC model cannot represent that split; callers should check
 /// for this before calling (see `mixed_relationship_types`) and stop export
 /// instead of silently picking one.
+///
+/// Every fact is written as a generic `FACT` tag with a `TYPE` subordinate
+/// (rather than a matching standard attribute tag like `OCCU`) so its
+/// free-text kind always round-trips exactly; `parse` still recognizes the
+/// standard tags on import for interop with other programs' files.
 pub fn write_with_data(
     people: &[crate::Person],
     links: &[(String, String)],
@@ -559,6 +708,7 @@ pub fn write_with_data(
     events: &[crate::Event],
     sources: &[crate::Source],
     relationship_types: &[(String, String, String)],
+    facts: &[crate::Fact],
 ) -> String {
     use std::collections::BTreeMap;
 
@@ -717,6 +867,99 @@ pub fn write_with_data(
                 .filter(|source| valid_sources.contains(source))
             {
                 out.push_str(&format!("2 SOUR @{source}@\n"));
+            }
+        }
+        for fact in facts.iter().filter(|fact| fact.person == id) {
+            let kind = fact.kind.trim();
+            if kind.is_empty() {
+                continue;
+            }
+            out.push_str(&format!(
+                "1 FACT{}\n",
+                fact.value
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| format!(" {value}"))
+                    .unwrap_or_default()
+            ));
+            out.push_str(&format!("2 TYPE {kind}\n"));
+            if let Some(date) = fact
+                .date
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                out.push_str(&format!("2 DATE {date}\n"));
+            }
+            let place = fact
+                .place
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let structured_place = fact.structured_place.as_ref();
+            if place.is_some() || structured_place.is_some() {
+                match place {
+                    Some(place) => out.push_str(&format!("2 PLAC {place}\n")),
+                    None => out.push_str("2 PLAC\n"),
+                }
+                if let Some(structured) = structured_place {
+                    if structured.latitude.is_some() || structured.longitude.is_some() {
+                        out.push_str("3 MAP\n");
+                        if let Some(lati) = structured.latitude {
+                            out.push_str(&format!("4 LATI {lati}\n"));
+                        }
+                        if let Some(long) = structured.longitude {
+                            out.push_str(&format!("4 LONG {long}\n"));
+                        }
+                    }
+                    if let Some(locality) = structured
+                        .locality
+                        .as_deref()
+                        .filter(|v| !v.trim().is_empty())
+                    {
+                        out.push_str(&format!("3 _LOCALITY {locality}\n"));
+                    }
+                    if let Some(region) = structured
+                        .region
+                        .as_deref()
+                        .filter(|v| !v.trim().is_empty())
+                    {
+                        out.push_str(&format!("3 _REGION {region}\n"));
+                    }
+                    if let Some(country) = structured
+                        .country
+                        .as_deref()
+                        .filter(|v| !v.trim().is_empty())
+                    {
+                        out.push_str(&format!("3 _COUNTRY {country}\n"));
+                    }
+                }
+            }
+            if let Some(note) = fact
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                out.push_str(&format!("2 NOTE {note}\n"));
+            }
+            if !fact.status.trim().is_empty() {
+                out.push_str(&format!("2 _STATUS {}\n", fact.status.trim()));
+            }
+            for citation in &fact.citations {
+                if !valid_sources.contains(citation.source.as_str()) {
+                    continue;
+                }
+                out.push_str(&format!("2 SOUR @{}@\n", citation.source));
+                if let Some(detail) = citation
+                    .detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    out.push_str(&format!("3 PAGE {detail}\n"));
+                }
             }
         }
         if let Some(fam_id) = famc.get(id) {
@@ -994,7 +1237,7 @@ mod tests {
             ("I1".to_string(), "I3".to_string(), "Adoptive".to_string()),
             ("I2".to_string(), "I3".to_string(), "Adoptive".to_string()),
         ];
-        let text = write_with_data(&people, &links, &[], &[], &[], &relationship_types);
+        let text = write_with_data(&people, &links, &[], &[], &[], &relationship_types, &[]);
         assert!(text.contains("2 PEDI adopted"), "{text}");
 
         let tree = parse(&text).unwrap();
@@ -1034,6 +1277,83 @@ mod tests {
             ("I2".to_string(), "I3".to_string(), "Step".to_string()),
         ];
         assert!(mixed_relationship_types(&links, &agreeing).is_empty());
+    }
+
+    #[test]
+    fn fact_round_trips_through_generic_fact_tag() {
+        let dad = person("I1", "Dad One");
+        let source = crate::Source {
+            id: "S1".into(),
+            title: "Census".into(),
+            detail: None,
+            source_type: None,
+            creator: None,
+            publication: None,
+            repository: None,
+            source_date: None,
+            transcription: None,
+            research_notes: None,
+            quality: None,
+            repository_id: None,
+            collection_id: None,
+        };
+        let fact = crate::Fact {
+            id: "F1".into(),
+            person: "I1".into(),
+            kind: "Occupation".into(),
+            value: Some("Carpenter".into()),
+            date: Some("1920".into()),
+            date_qualifier: "Exact".into(),
+            place: Some("Leeds, England".into()),
+            structured_place: Some(crate::StructuredPlace {
+                locality: Some("Leeds".into()),
+                region: Some("Yorkshire".into()),
+                country: Some("England".into()),
+                latitude: Some(53.8),
+                longitude: Some(-1.55),
+            }),
+            note: Some("From the 1920 census".into()),
+            status: "Supported".into(),
+            citations: vec![crate::FactCitation {
+                source: "S1".into(),
+                detail: Some("page 12".into()),
+            }],
+        };
+        let text = write_with_data(
+            std::slice::from_ref(&dad),
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&source),
+            &[],
+            std::slice::from_ref(&fact),
+        );
+        assert!(text.contains("1 FACT Carpenter"), "{text}");
+        assert!(text.contains("2 TYPE Occupation"), "{text}");
+        assert!(text.contains("3 _LOCALITY Leeds"), "{text}");
+        assert!(text.contains("4 LATI 53.8"), "{text}");
+        assert!(text.contains("2 _STATUS Supported"), "{text}");
+        assert!(text.contains("3 PAGE page 12"), "{text}");
+
+        let tree = parse(&text).unwrap();
+        assert_eq!(tree.facts.len(), 1);
+        let parsed = &tree.facts[0];
+        assert_eq!(parsed.person, "I1");
+        assert_eq!(parsed.kind, "Occupation");
+        assert_eq!(parsed.value.as_deref(), Some("Carpenter"));
+        assert_eq!(parsed.date.as_deref(), Some("1920"));
+        assert_eq!(parsed.place.as_deref(), Some("Leeds, England"));
+        assert_eq!(parsed.locality.as_deref(), Some("Leeds"));
+        assert_eq!(parsed.region.as_deref(), Some("Yorkshire"));
+        assert_eq!(parsed.country.as_deref(), Some("England"));
+        assert_eq!(parsed.latitude, Some(53.8));
+        assert_eq!(parsed.longitude, Some(-1.55));
+        assert_eq!(parsed.note.as_deref(), Some("From the 1920 census"));
+        assert_eq!(parsed.status.as_deref(), Some("Supported"));
+        assert_eq!(
+            parsed.sources,
+            vec![("S1".to_string(), Some("page 12".to_string()))]
+        );
     }
 
     #[test]

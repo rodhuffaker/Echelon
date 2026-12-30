@@ -24,9 +24,10 @@ impossible dates, duplicate marriages, and contradictory links, reusable
 repository and collection records a source can link to, prioritized
 research tasks with a cross-tree research queue, media attachments (images,
 documents, audio, video) with thumbnails, a viewer, and missing-file
-detection, GEDCOM import/export (now including relationship and
-partnership types), undo/redo, backups, themes, and SVG tree export. The
-latest test run passed 150 tests with 1 ignored.
+detection, GEDCOM import/export (now including relationship type,
+partnership type, and facts with their citations), undo/redo, backups,
+themes, and SVG tree export. The latest test run passed 152 tests with 1
+ignored.
 
 The main limitations are structural: facts and citations are still relatively
 simple, dates and places are mostly free text, GEDCOM support is a focused
@@ -291,11 +292,27 @@ Civil union, Religious union, and Informal write their label as-is, plain
 Marriage writes no TYPE line, and an unrecognized TYPE value from a
 third-party file imports as "Unknown" rather than failing the whole import.
 Importing a GEDCOM file now also writes relationship types back via
-`normalize_relationship_type`/`normalize_partnership_type`. Remaining under
-this item: facts and their citations, enriched source metadata (and a real
-REPO record for `Repository`/`Collection`), notes, and media (OBJE) — each
-still stops export today, and a documented supported-tag matrix and
-round-trip fixtures are still to come.
+`normalize_relationship_type`/`normalize_partnership_type`. Facts and their
+citations also round-trip now, removing that export guard too: every fact
+writes as a generic `FACT` tag with a `TYPE` subordinate (never a matching
+standard attribute tag like `OCCU`) so an arbitrary free-text kind always
+comes back exactly; date, place, note, and any number of source citations
+(each with its own page/detail text) travel as the usual DATE/PLAC/NOTE/SOUR
+substructure. A fact's structured place (locality/region/country and
+coordinates, kept separately from the free-text place) round-trips through
+the standard PLAC/MAP/LATI/LONG tags plus non-standard `_LOCALITY`/
+`_REGION`/`_COUNTRY` tags that only Echelon's own reader recognizes, and its
+evidence status (Working/Supported/Disputed/Rejected) round-trips through a
+non-standard `_STATUS` tag for the same reason — both documented exceptions
+to "use only standard tags," accepted because GEDCOM 5.5.1 has no tag for
+either and our own reader still recovers them exactly; a third-party reader
+simply ignores them. Reading a third-party file also recognizes the standard
+individual-attribute tags (OCCU, RELI, EDUC, NATI, RESI, TITL, and others) as
+facts, even though Echelon itself never writes them. Remaining under this
+item: enriched source metadata (and a real REPO record for
+`Repository`/`Collection`), notes, and media (OBJE) — each still stops
+export today, and a documented supported-tag matrix and round-trip fixtures
+are still to come.
 
 ## Scope boundary
 

@@ -767,6 +767,45 @@ impl Store {
                 )?;
             }
         }
+        for fact in &tree.facts {
+            let Some(&person_id) = id_of.get(fact.person.as_str()) else {
+                continue;
+            };
+            let kind = fact.kind.trim();
+            if kind.is_empty() {
+                continue;
+            }
+            let status = crate::gedcom::normalize_fact_status(fact.status.as_deref().unwrap_or(""));
+            tx.execute(
+                "INSERT INTO fact(person_id,kind,value,date,place,note,status,date_qualifier) VALUES (?1,?2,?3,?4,?5,?6,?7,'Exact')",
+                params![
+                    person_id,
+                    kind,
+                    clean_optional(fact.value.as_deref()),
+                    clean_optional(fact.date.as_deref()),
+                    clean_optional(fact.place.as_deref()),
+                    clean_optional(fact.note.as_deref()),
+                    status,
+                ],
+            )?;
+            let fact_id = tx.last_insert_rowid();
+            let structured_place = StructuredPlace {
+                locality: fact.locality.clone(),
+                region: fact.region.clone(),
+                country: fact.country.clone(),
+                latitude: fact.latitude,
+                longitude: fact.longitude,
+            };
+            save_fact_place(&tx, fact_id, Some(&structured_place))?;
+            for (source_xref, detail) in &fact.sources {
+                if let Some(&source_id) = source_id_of.get(source_xref.as_str()) {
+                    tx.execute(
+                        "INSERT INTO fact_source(fact_id,source_id,detail) VALUES (?1,?2,?3)",
+                        params![fact_id, source_id, clean_optional(detail.as_deref())],
+                    )?;
+                }
+            }
+        }
         tx.commit()?;
         Ok(tree.people.len())
 

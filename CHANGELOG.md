@@ -10,6 +10,13 @@
   `fact_place` table creation is likewise idempotent.
 
 ### Added
+- GEDCOM export and import now round-trip facts and their citations, date,
+  place (including the separately-recorded structured place and its
+  coordinates), note, and evidence status. Facts write as a generic FACT tag
+  with a TYPE subordinate so any free-text fact kind round-trips exactly;
+  importing a third-party file also recognizes standard attribute tags
+  (OCCU, RELI, EDUC, and others) as facts. This removes the guard that used
+  to stop export whenever any fact existed.
 - GEDCOM export and import now round-trip parent-child relationship type
   (via the standard FAMC/PEDI tag, with a stable non-standard PEDI word for
   the three types 5.5.1 has no tag for) and marriage partnership type (via
