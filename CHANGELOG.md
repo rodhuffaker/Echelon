@@ -10,6 +10,11 @@
   `fact_place` table creation is likewise idempotent.
 
 ### Added
+- A source-quality classification (Original, Derivative, Authored, Uncertain,
+  or unspecified) on the Sources tab, kept separate from the free-text source
+  type and from the title/detail wording the user entered. GEDCOM export stops
+  while a rated source is present, same as other enriched source metadata.
+  Schema v15 adds the field.
 - A Facts profile tab for separate claims with raw date/place text, notes, and
   multiple source citations. Fact records are searchable and undoable; schema
   v10 adds fact and citation tables.

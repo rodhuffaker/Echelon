@@ -53,7 +53,7 @@ impl Store {
         check.prepare("SELECT id, name, birth_place FROM person LIMIT 0")?;
         check.prepare("SELECT parent_id, child_id FROM parent_child LIMIT 0")?;
         let version: i64 = check.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 14 {
+        if version > 15 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
@@ -69,13 +69,13 @@ impl Store {
         }
         let connection = Connection::open(path)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 14 {
+        if version > 15 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
         }
         // Preserve the original file before any schema upgrade.
-        if version < 14 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
+        if version < 15 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
             crate::safety::create_backup(&connection, path)?;
         }
         connection.execute_batch(
@@ -253,13 +253,31 @@ impl Store {
             (|| -> rusqlite::Result<()> {
                 connection.execute_batch("BEGIN IMMEDIATE;")?;
                 for (column, add_sql) in [
-                    ("source_type", "ALTER TABLE source ADD COLUMN source_type TEXT;"),
+                    (
+                        "source_type",
+                        "ALTER TABLE source ADD COLUMN source_type TEXT;",
+                    ),
                     ("creator", "ALTER TABLE source ADD COLUMN creator TEXT;"),
-                    ("publication", "ALTER TABLE source ADD COLUMN publication TEXT;"),
-                    ("repository", "ALTER TABLE source ADD COLUMN repository TEXT;"),
-                    ("source_date", "ALTER TABLE source ADD COLUMN source_date TEXT;"),
-                    ("transcription", "ALTER TABLE source ADD COLUMN transcription TEXT;"),
-                    ("research_notes", "ALTER TABLE source ADD COLUMN research_notes TEXT;"),
+                    (
+                        "publication",
+                        "ALTER TABLE source ADD COLUMN publication TEXT;",
+                    ),
+                    (
+                        "repository",
+                        "ALTER TABLE source ADD COLUMN repository TEXT;",
+                    ),
+                    (
+                        "source_date",
+                        "ALTER TABLE source ADD COLUMN source_date TEXT;",
+                    ),
+                    (
+                        "transcription",
+                        "ALTER TABLE source ADD COLUMN transcription TEXT;",
+                    ),
+                    (
+                        "research_notes",
+                        "ALTER TABLE source ADD COLUMN research_notes TEXT;",
+                    ),
                 ] {
                     ensure_column(&connection, "source", column, add_sql)?;
                 }
@@ -323,6 +341,23 @@ impl Store {
                     let _ = connection.execute_batch("ROLLBACK;");
                     Err(error)
                 })?;
+        }
+        if version < 15 {
+            (|| -> rusqlite::Result<()> {
+                connection.execute_batch("BEGIN IMMEDIATE;")?;
+                ensure_column(
+                    &connection,
+                    "source",
+                    "quality",
+                    "ALTER TABLE source ADD COLUMN quality TEXT
+                        CHECK (quality IS NULL OR quality IN ('Original','Derivative','Authored','Uncertain'));",
+                )?;
+                connection.execute_batch("PRAGMA user_version = 15; COMMIT;")
+            })()
+            .or_else(|error| {
+                let _ = connection.execute_batch("ROLLBACK;");
+                Err(error)
+            })?;
         }
         crate::safety::initialize_history(&connection)?;
         let mut store = Self {
@@ -1256,7 +1291,9 @@ impl Store {
     }
 
     pub fn add_source(&mut self, title: &str, detail: Option<&str>) -> rusqlite::Result<Source> {
-        self.add_source_with_metadata(title, detail, None, None, None, None, None, None, None)
+        self.add_source_with_metadata(
+            title, detail, None, None, None, None, None, None, None, None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1271,6 +1308,7 @@ impl Store {
         source_date: Option<&str>,
         transcription: Option<&str>,
         research_notes: Option<&str>,
+        quality: Option<&str>,
     ) -> rusqlite::Result<Source> {
         self.edit("Add source", |store| {
             let title = title.trim();
@@ -1279,9 +1317,10 @@ impl Store {
                     "Source title cannot be empty".into(),
                 ));
             }
+            let quality = validated_source_quality(quality)?;
             store.connection.execute(
-                "INSERT INTO source(title, detail, source_type, creator, publication, repository, source_date, transcription, research_notes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![title, clean_optional(detail), clean_optional(source_type), clean_optional(creator), clean_optional(publication), clean_optional(repository), clean_optional(source_date), clean_optional(transcription), clean_optional(research_notes)],
+                "INSERT INTO source(title, detail, source_type, creator, publication, repository, source_date, transcription, research_notes, quality) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![title, clean_optional(detail), clean_optional(source_type), clean_optional(creator), clean_optional(publication), clean_optional(repository), clean_optional(source_date), clean_optional(transcription), clean_optional(research_notes), quality],
             )?;
             Ok(Source {
                 id: format!("S{}", store.connection.last_insert_rowid()),
@@ -1294,6 +1333,7 @@ impl Store {
                 source_date: clean_optional(source_date).map(str::to_owned),
                 transcription: clean_optional(transcription).map(str::to_owned),
                 research_notes: clean_optional(research_notes).map(str::to_owned),
+                quality: quality.map(str::to_owned),
             })
         })
     }
@@ -1320,6 +1360,7 @@ impl Store {
             existing.source_date.as_deref(),
             existing.transcription.as_deref(),
             existing.research_notes.as_deref(),
+            existing.quality.as_deref(),
         )
     }
 
@@ -1336,6 +1377,7 @@ impl Store {
         source_date: Option<&str>,
         transcription: Option<&str>,
         research_notes: Option<&str>,
+        quality: Option<&str>,
     ) -> rusqlite::Result<Source> {
         self.edit("Edit source", |store| {
             let db_id = parse_prefixed(id, 'S')?;
@@ -1345,9 +1387,10 @@ impl Store {
                     "Source title cannot be empty".into(),
                 ));
             }
+            let quality = validated_source_quality(quality)?;
             let updated = store.connection.execute(
-                "UPDATE source SET title=?1, detail=?2, source_type=?3, creator=?4, publication=?5, repository=?6, source_date=?7, transcription=?8, research_notes=?9 WHERE id=?10",
-                params![title, clean_optional(detail), clean_optional(source_type), clean_optional(creator), clean_optional(publication), clean_optional(repository), clean_optional(source_date), clean_optional(transcription), clean_optional(research_notes), db_id],
+                "UPDATE source SET title=?1, detail=?2, source_type=?3, creator=?4, publication=?5, repository=?6, source_date=?7, transcription=?8, research_notes=?9, quality=?10 WHERE id=?11",
+                params![title, clean_optional(detail), clean_optional(source_type), clean_optional(creator), clean_optional(publication), clean_optional(repository), clean_optional(source_date), clean_optional(transcription), clean_optional(research_notes), quality, db_id],
             )?;
             if updated != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -1363,6 +1406,7 @@ impl Store {
                 source_date: clean_optional(source_date).map(str::to_owned),
                 transcription: clean_optional(transcription).map(str::to_owned),
                 research_notes: clean_optional(research_notes).map(str::to_owned),
+                quality: quality.map(str::to_owned),
             })
         })
     }
@@ -1388,7 +1432,7 @@ impl Store {
     pub fn load_sources(&self) -> rusqlite::Result<Vec<Source>> {
         let mut stmt = self
             .connection
-            .prepare("SELECT id, title, detail, source_type, creator, publication, repository, source_date, transcription, research_notes FROM source ORDER BY id")?;
+            .prepare("SELECT id, title, detail, source_type, creator, publication, repository, source_date, transcription, research_notes, quality FROM source ORDER BY id")?;
         stmt.query_map([], |row| {
             Ok(Source {
                 id: format!("S{}", row.get::<_, i64>(0)?),
@@ -1401,6 +1445,7 @@ impl Store {
                 source_date: row.get(7)?,
                 transcription: row.get(8)?,
                 research_notes: row.get(9)?,
+                quality: row.get(10)?,
             })
         })?
         .collect()
@@ -1526,6 +1571,20 @@ impl Store {
 
 fn clean_optional(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Cleans an optional source quality value and rejects anything outside the
+/// fixed set, without touching the source's other free-text fields.
+fn validated_source_quality(quality: Option<&str>) -> rusqlite::Result<Option<&str>> {
+    match clean_optional(quality) {
+        None => Ok(None),
+        Some(value) if matches!(value, "Original" | "Derivative" | "Authored" | "Uncertain") => {
+            Ok(Some(value))
+        }
+        Some(_) => Err(rusqlite::Error::InvalidParameterName(
+            "Source quality must be Original, Derivative, Authored, or Uncertain".into(),
+        )),
+    }
 }
 
 fn validate_fact_status(status: &str) -> rusqlite::Result<()> {

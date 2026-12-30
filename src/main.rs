@@ -30,6 +30,7 @@ struct EchelonApp {
     source_date: String,
     source_transcription: String,
     source_research_notes: String,
+    source_quality: String,
     source_query: String,
     spouse_form_for: Option<String>,
     spouse_suggestions: Vec<(String, usize)>,
@@ -202,6 +203,7 @@ impl EchelonApp {
             source_date: String::new(),
             source_transcription: String::new(),
             source_research_notes: String::new(),
+            source_quality: String::new(),
             source_query: String::new(),
             spouse_form_for: None,
             spouse_suggestions: Vec::new(),
@@ -955,6 +957,7 @@ impl EchelonApp {
                     || source.source_date.is_some()
                     || source.transcription.is_some()
                     || source.research_notes.is_some()
+                    || source.quality.is_some()
             })
             .count();
         if enriched_source_count > 0 {
@@ -2207,6 +2210,7 @@ impl EchelonApp {
                                     source.transcription.clone().unwrap_or_default();
                                 self.source_research_notes =
                                     source.research_notes.clone().unwrap_or_default();
+                                self.source_quality = source.quality.clone().unwrap_or_default();
                             }
                             if ui.small_button("Remove").clicked() {
                                 self.pending_delete_source = Some(source.id.clone());
@@ -2227,6 +2231,7 @@ impl EchelonApp {
                                 &mut self.source_date,
                                 &mut self.source_transcription,
                                 &mut self.source_research_notes,
+                                &mut self.source_quality,
                             );
                             ui.horizontal(|ui| {
                                 if ui.button("Save source").clicked() {
@@ -2241,6 +2246,7 @@ impl EchelonApp {
                         }
                         let metadata = [
                             source.source_type.as_deref(),
+                            source.quality.as_deref(),
                             source.creator.as_deref(),
                             source.publication.as_deref(),
                             source.repository.as_deref(),
@@ -2296,6 +2302,7 @@ impl EchelonApp {
                     &mut self.source_date,
                     &mut self.source_transcription,
                     &mut self.source_research_notes,
+                    &mut self.source_quality,
                 );
                 if ui
                     .add_enabled(self.store.is_some(), egui::Button::new("Add source"))
@@ -2317,6 +2324,7 @@ impl EchelonApp {
                     Some(&self.source_date),
                     Some(&self.source_transcription),
                     Some(&self.source_research_notes),
+                    Some(&self.source_quality),
                 ) {
                     Ok(_) => {
                         self.source_title.clear();
@@ -2328,6 +2336,7 @@ impl EchelonApp {
                         self.source_date.clear();
                         self.source_transcription.clear();
                         self.source_research_notes.clear();
+                        self.source_quality.clear();
                         self.notice = "Source added.".into();
                     }
                     Err(error) => self.notice = format!("Could not add source: {error}"),
@@ -2345,6 +2354,7 @@ impl EchelonApp {
                     Some(&self.source_date),
                     Some(&self.source_transcription),
                     Some(&self.source_research_notes),
+                    Some(&self.source_quality),
                 ) {
                     Ok(_) => {
                         self.editing_source = None;
@@ -4266,6 +4276,37 @@ fn fact_status_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, status: &mut 
     });
 }
 
+/// `quality` is empty for "Unspecified" (stored as NULL), or one of the four
+/// genealogical source classifications.
+fn source_quality_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, quality: &mut String) {
+    ui.horizontal(|ui| {
+        ui.label("Source quality");
+        let selected = if quality.is_empty() {
+            "Unspecified"
+        } else {
+            quality.as_str()
+        };
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(quality.is_empty(), "Unspecified")
+                    .clicked()
+                {
+                    quality.clear();
+                }
+                for value in ["Original", "Derivative", "Authored", "Uncertain"] {
+                    if ui
+                        .selectable_label(quality.as_str() == value, value)
+                        .clicked()
+                    {
+                        *quality = value.to_owned();
+                    }
+                }
+            });
+    });
+}
+
 fn fact_date_qualifier_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, qualifier: &mut String) {
     ui.horizontal(|ui| {
         ui.label("Date qualifier");
@@ -4350,6 +4391,7 @@ fn parse_optional_coordinate(value: &str, label: &str) -> Result<Option<f64>, St
     Ok(Some(coordinate))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn source_metadata_fields(
     ui: &mut egui::Ui,
     detail: &mut String,
@@ -4360,7 +4402,9 @@ fn source_metadata_fields(
     source_date: &mut String,
     transcription: &mut String,
     research_notes: &mut String,
+    quality: &mut String,
 ) {
+    source_quality_picker(ui, "source_quality_picker", quality);
     ui.add(
         egui::TextEdit::singleline(source_type)
             .hint_text("Source type (census, register, letter…)")

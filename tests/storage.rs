@@ -414,6 +414,80 @@ fn events_and_sources_survive_reopen_with_citations_and_marriage_partner() {
 }
 
 #[test]
+fn source_quality_round_trips_and_rejects_values_outside_the_fixed_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quality.ech");
+    let mut store = Store::open(&path).unwrap();
+    let source = store
+        .add_source_with_metadata(
+            "Parish register",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Original"),
+        )
+        .unwrap();
+    assert_eq!(source.quality.as_deref(), Some("Original"));
+    assert!(
+        store
+            .add_source_with_metadata(
+                "Family story",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("Guess"),
+            )
+            .is_err()
+    );
+    let updated = store
+        .update_source_with_metadata(
+            &source.id,
+            "Parish register",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Uncertain"),
+        )
+        .unwrap();
+    assert_eq!(updated.quality.as_deref(), Some("Uncertain"));
+    let cleared = store
+        .update_source_with_metadata(
+            &source.id,
+            "Parish register",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(cleared.quality, None);
+    drop(store);
+
+    let store = Store::open_existing(&path).unwrap();
+    assert_eq!(store.load_sources().unwrap()[0].quality, None);
+}
+
+#[test]
 fn deleting_source_keeps_events_but_clears_citation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("src.ech");
@@ -616,7 +690,7 @@ fn stale_schema_version_with_new_columns_upgrades_without_losing_profile_data() 
     let version: i64 = raw
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, 15);
     store.undo().unwrap();
     assert!(store.load_research_items(&person.id).unwrap().is_empty());
 }
@@ -677,7 +751,7 @@ fn schema_v3_v7_and_v8_databases_upgrade_and_remain_reopenable() {
         let actual: i64 = raw
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(actual, 14);
+        assert_eq!(actual, 15);
     }
 }
 

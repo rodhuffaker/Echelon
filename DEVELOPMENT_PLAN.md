@@ -19,7 +19,7 @@ details, life events, sources, one source citation per event, searchable facts
 with multiple citations, per-person notes and research checklists, search,
 ancestor/descendant tree view, GEDCOM
 import/export, undo/redo, backups, themes, and SVG tree export. The latest
-test run passed 98 tests with 1 ignored.
+test run passed 99 tests with 1 ignored.
 
 The main limitations are structural: facts and citations are still relatively
 simple, dates and places are mostly free text, GEDCOM support is a focused
@@ -93,7 +93,7 @@ small set of fields and one-source events.
       is implemented, so exports cannot silently omit the new records.
 - [x] Record source type, author/creator, publication or repository details,
       date, locator, transcription, and research notes.
-- [ ] Add source-quality values such as original, derivative, authored, and
+- [x] Add source-quality values such as original, derivative, authored, and
       uncertain; retain user-entered descriptions.
 - [x] Add conclusion statuses for working, supported, disputed, and rejected
       claims while retaining the claim and its citations.
@@ -209,11 +209,15 @@ with a general fact record and multiple citations per fact. The current slice
 adds searchable claims and a Facts profile workflow without changing the
 existing vital-details fields. Storage, source-deletion cleanup, undo/redo,
 search, and adding a sourced claim through the profile have regression
-coverage. Source metadata, fact conclusion status, date qualifiers, and
-structured place details are now editable. Next, add date precision semantics
-and show structured place relationships more broadly. GEDCOM fact and enriched
-source round-tripping is tracked under Milestone 5; export currently stops
-when facts or enriched source metadata are present.
+coverage. Source metadata, fact conclusion status, date qualifiers, structured
+place details, and a source-quality classification (original, derivative,
+authored, uncertain, or unspecified, kept separate from the free-text source
+type) are now editable. Only one Milestone 2 item remains:
+showing conflicting facts and their citations grouped together on a profile
+(today they list in creation order, not grouped by kind). GEDCOM fact and
+enriched source round-tripping is tracked under Milestone 5; export currently
+stops when facts or enriched source metadata — now including quality — are
+present.
 
 ## Scope boundary
 

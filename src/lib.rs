@@ -34,6 +34,9 @@ pub struct Source {
     pub source_date: Option<String>,
     pub transcription: Option<String>,
     pub research_notes: Option<String>,
+    /// Original, Derivative, Authored, or Uncertain; separate from the
+    /// free-text `source_type` and never required.
+    pub quality: Option<String>,
 }
 
 /// A dated/placed life event attached to one person, optionally to a second
