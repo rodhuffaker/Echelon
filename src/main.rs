@@ -6510,7 +6510,7 @@ mod tests {
         app.people = (0..10_000)
             .map(|i| Person {
                 id: format!("I{i}"),
-                name: format!("Person {i} Huffaker"),
+                name: format!("Person {i} Benchmark"),
                 aliases: vec![format!("Alias {i}")],
                 sex: Some("Male".into()),
                 birth_date: Some("1900".into()),
@@ -6526,7 +6526,7 @@ mod tests {
         app.links = (1..10_000)
             .map(|i| (format!("I{}", (i - 1) / 2), format!("I{i}")))
             .collect();
-        app.query = "Huffaker 1900".into();
+        app.query = "Benchmark 1900".into();
         let start = Instant::now();
         for _ in 0..100 {
             black_box(search_with_family(
@@ -6688,15 +6688,15 @@ mod tests {
         app.new_name = "Robert".into();
         app.save_person();
         let parent = app.selected_id.clone().unwrap();
-        app.new_name = "Rodney".into();
+        app.new_name = "Riley".into();
         app.save_person();
         app.link_parent(&parent);
         let reopened = EchelonApp::open(&path);
-        let results = search_with_family(&reopened.people, &reopened.links, "rodney robert");
+        let results = search_with_family(&reopened.people, &reopened.links, "riley robert");
         assert!(
             results
                 .iter()
-                .any(|r| r.person.name == "Rodney" && r.reason.contains("parent"))
+                .any(|r| r.person.name == "Riley" && r.reason.contains("parent"))
         );
     }
 

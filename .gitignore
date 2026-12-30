@@ -1,1 +1,5 @@
 /target/
+*.ech
+*.ged
+*.gedcom
+
