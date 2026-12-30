@@ -25,9 +25,9 @@ repository and collection records a source can link to, prioritized
 research tasks with a cross-tree research queue, media attachments (images,
 documents, audio, video) with thumbnails, a viewer, and missing-file
 detection, GEDCOM import/export (now including relationship type,
-partnership type, and facts with their citations), undo/redo, backups,
-themes, and SVG tree export. The latest test run passed 152 tests with 1
-ignored.
+partnership type, facts with their citations, and person notes),
+undo/redo, backups, themes, and SVG tree export. The latest test run
+passed 154 tests with 1 ignored.
 
 The main limitations are structural: facts and citations are still relatively
 simple, dates and places are mostly free text, GEDCOM support is a focused
@@ -308,10 +308,16 @@ to "use only standard tags," accepted because GEDCOM 5.5.1 has no tag for
 either and our own reader still recovers them exactly; a third-party reader
 simply ignores them. Reading a third-party file also recognizes the standard
 individual-attribute tags (OCCU, RELI, EDUC, NATI, RESI, TITL, and others) as
-facts, even though Echelon itself never writes them. Remaining under this
-item: enriched source metadata (and a real REPO record for
-`Repository`/`Collection`), notes, and media (OBJE) — each still stops
-export today, and a documented supported-tag matrix and round-trip fixtures
+facts, even though Echelon itself never writes them. A person's free-text
+notes now round-trip through a level-1 NOTE tag too — this closes a
+pre-existing silent-loss gap, since export previously dropped them without
+any guard at all. This minimal writer has no CONC/CONT line-continuation
+support, so any multi-line free text it writes (a person's notes, a fact's
+note) is flattened to one line, words space-joined, rather than ever
+splitting into un-leveled lines that would corrupt the file. Remaining under
+this item: enriched source metadata (and a real REPO record for
+`Repository`/`Collection`) and media (OBJE) — both still stop export today —
+plus a documented supported-tag matrix and round-trip fixtures
 are still to come.
 
 ## Scope boundary

@@ -9388,6 +9388,40 @@ mod tests {
     }
 
     #[test]
+    fn gedcom_export_and_import_round_trip_a_persons_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.ech");
+        let mut app = EchelonApp::open(&path);
+        app.new_name = "Pat".into();
+        app.save_person();
+        let person_id = app.selected_id.clone().unwrap();
+        app.store
+            .as_mut()
+            .unwrap()
+            .update_notes(&person_id, Some("Grew up on the family farm."))
+            .unwrap();
+        app.people = app.store.as_ref().unwrap().load_people().unwrap();
+        let target = dir.path().join("notes.ged");
+        app.export_gedcom_file(&target).unwrap();
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(
+            text.contains("1 NOTE Grew up on the family farm."),
+            "{text}"
+        );
+
+        let tree = echelon::gedcom::parse(&text).unwrap();
+        let reimported = dir.path().join("notes-reimport.ech");
+        let mut app2 = EchelonApp::open(&reimported);
+        app2.store.as_mut().unwrap().import_gedcom(&tree).unwrap();
+        let people = app2.store.as_ref().unwrap().load_people().unwrap();
+        let reimported_person = people.iter().find(|p| p.name == "Pat").unwrap();
+        assert_eq!(
+            reimported_person.notes.as_deref(),
+            Some("Grew up on the family farm.")
+        );
+    }
+
+    #[test]
     fn gedcom_export_and_import_round_trip_a_non_marriage_partnership_type() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("civil-union.ech");

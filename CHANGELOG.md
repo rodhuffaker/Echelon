@@ -8,6 +8,8 @@
   `user_version` lags behind columns it already has. Those steps now check
   for an existing column first, matching the v7/v8 upgrades; the v14 upgrade's
   `fact_place` table creation is likewise idempotent.
+- GEDCOM export previously dropped a person's free-text notes with no
+  warning at all. They now round-trip through a level-1 NOTE tag.
 
 ### Added
 - GEDCOM export and import now round-trip facts and their citations, date,

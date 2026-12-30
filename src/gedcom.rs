@@ -13,6 +13,9 @@ pub struct GedcomPerson {
     pub birth_place: Option<String>,
     pub death_date: Option<String>,
     pub death_place: Option<String>,
+    /// From the INDI's own level-1 NOTE tag(s); more than one is joined with
+    /// a blank line, since Echelon's person has a single free-text notes field.
+    pub notes: Option<String>,
 }
 
 /// The parsed tree: people, `(parent_xref, child_xref)` links, and marriages.
@@ -311,7 +314,16 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                         .map(str::to_owned)
                         .or_else(|| line.value.map(|v| v.trim_matches('@').to_owned()));
                 }
-                (1, "FAMS" | "NOTE" | "CHAN" | "RFN" | "RIN" | "SOUR") => event = Event::None,
+                (1, "NOTE") => {
+                    event = Event::None;
+                    if let Some(value) = line.value.map(str::trim).filter(|v| !v.is_empty()) {
+                        person.notes = Some(match person.notes.take() {
+                            Some(existing) => format!("{existing}\n\n{value}"),
+                            None => value.to_owned(),
+                        });
+                    }
+                }
+                (1, "FAMS" | "CHAN" | "RFN" | "RIN" | "SOUR") => event = Event::None,
                 (1, "FACT") => {
                     facts.push(GedcomFact {
                         person: person.xref.clone(),
@@ -560,6 +572,13 @@ fn gedcom_name(name: &str) -> String {
         Some((last, rest)) if !rest.is_empty() => format!("{} /{}/", rest.join(" "), last),
         _ => name.trim().to_owned(),
     }
+}
+
+/// Flatten free text to a single GEDCOM line value: this writer has no
+/// CONC/CONT line-continuation support, so an embedded newline would
+/// otherwise split into extra, un-leveled lines and corrupt the file.
+fn gedcom_text_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Map a stored sex value to a GEDCOM SEX tag value. Recognizes M/F (and
@@ -942,7 +961,7 @@ pub fn write_with_data(
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
             {
-                out.push_str(&format!("2 NOTE {note}\n"));
+                out.push_str(&format!("2 NOTE {}\n", gedcom_text_line(note)));
             }
             if !fact.status.trim().is_empty() {
                 out.push_str(&format!("2 _STATUS {}\n", fact.status.trim()));
@@ -961,6 +980,14 @@ pub fn write_with_data(
                     out.push_str(&format!("3 PAGE {detail}\n"));
                 }
             }
+        }
+        if let Some(notes) = person
+            .notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            out.push_str(&format!("1 NOTE {}\n", gedcom_text_line(notes)));
         }
         if let Some(fam_id) = famc.get(id) {
             out.push_str(&format!("1 FAMC @{fam_id}@\n"));
@@ -1353,6 +1380,23 @@ mod tests {
         assert_eq!(
             parsed.sources,
             vec![("S1".to_string(), Some("page 12".to_string()))]
+        );
+    }
+
+    #[test]
+    fn person_notes_round_trip_through_note_tag() {
+        let mut dad = person("I1", "Dad One");
+        dad.notes = Some("Served in the war.\nMoved to Leeds in 1950.".into());
+        let text = write(&[dad], &[]);
+        assert!(
+            text.contains("1 NOTE Served in the war. Moved to Leeds in 1950."),
+            "{text}"
+        );
+
+        let tree = parse(&text).unwrap();
+        assert_eq!(
+            tree.people[0].notes.as_deref(),
+            Some("Served in the war. Moved to Leeds in 1950.")
         );
     }
 

@@ -681,8 +681,8 @@ impl Store {
             let name = person.name.trim();
             let name = if name.is_empty() { "Unknown" } else { name };
             tx.execute(
-                "INSERT INTO person(name, birth_place, birth_date, death_date, death_place, sex)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO person(name, birth_place, birth_date, death_date, death_place, sex, notes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     name,
                     clean_optional(person.birth_place.as_deref()),
@@ -690,6 +690,7 @@ impl Store {
                     clean_optional(person.death_date.as_deref()),
                     clean_optional(person.death_place.as_deref()),
                     clean_optional(person.sex.as_deref()),
+                    clean_optional(person.notes.as_deref()),
                 ],
             )?;
             let new_id = tx.last_insert_rowid();
