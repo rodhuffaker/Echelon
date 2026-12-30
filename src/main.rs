@@ -125,7 +125,12 @@ struct EchelonApp {
     merge_keep: Option<String>,
     merge_duplicate: Option<String>,
     pending_person_merge: Option<(String, String)>,
+    database_validation_report: Option<echelon::storage::DatabaseValidationReport>,
+    pending_database_repair: bool,
     export_name: String,
+    export_exclude_undated_deaths: bool,
+    export_include_private_notes: bool,
+    export_include_opaque_records: bool,
     tree_export_name: String,
     picker_task: Option<PickerTab>,
     picker_location: String,
@@ -296,6 +301,7 @@ enum MainView {
     Review,
     ResearchQueue,
     Duplicates,
+    DatabaseHealth,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -489,7 +495,12 @@ impl EchelonApp {
             merge_keep: None,
             merge_duplicate: None,
             pending_person_merge: None,
+            database_validation_report: None,
+            pending_database_repair: false,
             export_name: "echelon-export.ged".to_owned(),
+            export_exclude_undated_deaths: true,
+            export_include_private_notes: false,
+            export_include_opaque_records: false,
             tree_export_name: "family-tree.svg".to_owned(),
             picker_task: None,
             picker_location: String::new(),
@@ -541,6 +552,8 @@ impl EchelonApp {
 
     // Called on every data-changing path, including imports and database switches.
     fn invalidate_views(&mut self) {
+        self.database_validation_report = None;
+        self.pending_database_repair = false;
         self.history_details.clear();
         self.spouse_form_for = None;
         self.editing_event = None;
@@ -1091,6 +1104,157 @@ impl EchelonApp {
             {
                 self.pending_person_merge = Some((keep_id.clone(), merge_id.clone()));
             }
+        }
+    }
+
+    fn draw_database_health(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Database validation");
+            ui.label(
+                egui::RichText::new(
+                    "Check SQLite storage and foreign-key references. Safe reference repair takes a full backup first; it only clears broken links or removes rows whose required record is missing.",
+                )
+                .color(pal.muted),
+            );
+        });
+        if self.store.is_none() {
+            ui.label("Open a database to validate it.");
+            return;
+        }
+        ui.add_space(10.0);
+        if ui.button("Scan database").clicked() {
+            self.database_validation_report = self
+                .store
+                .as_ref()
+                .and_then(|store| store.validate_database().ok());
+            self.pending_database_repair = false;
+        }
+        let Some(report) = self.database_validation_report.clone() else {
+            ui.label("Run a scan to check the current database.");
+            return;
+        };
+        ui.add_space(8.0);
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("SQLite integrity");
+            for message in &report.integrity_messages {
+                ui.label(message);
+            }
+            if report.integrity_messages == ["ok"] {
+                ui.label("No SQLite page or index errors found.");
+            }
+        });
+        ui.add_space(8.0);
+        if report.foreign_key_violations.is_empty() {
+            card_frame(pal).show(ui, |ui| {
+                ui.label("No broken foreign-key references found.");
+            });
+            return;
+        }
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for violation in &report.foreign_key_violations {
+            *counts.entry(violation.table.clone()).or_default() += 1;
+        }
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading(format!(
+                "{} broken reference(s)",
+                report.foreign_key_violations.len()
+            ));
+            for (table, count) in &counts {
+                ui.label(format!("{table}: {count}"));
+            }
+            ui.add_space(4.0);
+            for violation in report.foreign_key_violations.iter().take(12) {
+                ui.label(format!(
+                    "{} row {:?} refers to a missing {} record",
+                    violation.table, violation.rowid, violation.parent_table
+                ));
+            }
+            if report.foreign_key_violations.len() > 12 {
+                ui.label(format!(
+                    "and {} more",
+                    report.foreign_key_violations.len() - 12
+                ));
+            }
+        });
+        let supported = [
+            "alias",
+            "parent_child",
+            "parent_child_source",
+            "event",
+            "fact",
+            "fact_source",
+            "fact_place",
+            "research_item",
+            "source",
+            "collection",
+            "media",
+            "media_person",
+        ];
+        let can_repair = report.integrity_messages == ["ok"]
+            && report
+                .foreign_key_violations
+                .iter()
+                .all(|violation| supported.contains(&violation.table.as_str()));
+        if !can_repair {
+            ui.label(
+                egui::RichText::new(
+                    "Automatic repair is unavailable for this report. Create a backup and use database recovery if storage integrity failed.",
+                )
+                .color(pal.accent_deep),
+            );
+            return;
+        }
+        ui.add_space(8.0);
+        if self.pending_database_repair {
+            egui::Frame::new()
+                .fill(pal.accent_tint)
+                .corner_radius(8)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.strong("Back up and repair these references?");
+                    ui.label("Echelon first saves a full SQLite backup. Then it removes orphaned aliases, family links, facts, research tasks, media associations, and citations, and clears optional links to missing sources, repositories, collections, or people. If validation still fails, all repair changes roll back and the backup remains available.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Confirm backup and repair").clicked() {
+                            let result = self
+                                .store
+                                .as_mut()
+                                .ok_or_else(|| "No database is open.".to_owned())
+                                .and_then(|store| {
+                                    store
+                                        .repair_database_references()
+                                        .map_err(|error| error.to_string())
+                                });
+                            self.pending_database_repair = false;
+                            match result {
+                                Ok(backup) => {
+                                    self.database_validation_report = self
+                                        .store
+                                        .as_ref()
+                                        .and_then(|store| store.validate_database().ok());
+                                    self.notice = format!(
+                                        "Database repair completed. Pre-repair backup saved to {}.",
+                                        backup.display()
+                                    );
+                                }
+                                Err(error) => {
+                                    self.database_validation_report = self
+                                        .store
+                                        .as_ref()
+                                        .and_then(|store| store.validate_database().ok());
+                                    self.notice = format!("Database repair stopped: {error}");
+                                }
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.pending_database_repair = false;
+                        }
+                    });
+                });
+        } else if ui.button("Back up and repair references…").clicked() {
+            self.pending_database_repair = true;
         }
     }
 
@@ -1852,7 +2016,23 @@ impl EchelonApp {
         let media = store
             .load_media()
             .map_err(|error| format!("Cannot load media: {error}"))?;
-        let text = echelon::gedcom::write_with_repository_data(
+        let options = echelon::gedcom::GedcomExportOptions {
+            exclude_people_without_death_date: self.export_exclude_undated_deaths,
+            include_private_notes: self.export_include_private_notes,
+            include_opaque_records: self.export_include_opaque_records,
+        };
+        let exported_people = self
+            .people
+            .iter()
+            .filter(|person| {
+                !options.exclude_people_without_death_date
+                    || person
+                        .death_date
+                        .as_deref()
+                        .is_some_and(|date| !date.trim().is_empty())
+            })
+            .count();
+        let text = echelon::gedcom::write_with_options(
             &self.people,
             &self.links,
             &self.marriages,
@@ -1864,11 +2044,12 @@ impl EchelonApp {
             &relationship_types,
             &facts,
             &opaque_records,
+            &options,
         );
         std::fs::write(path, text).map_err(|error| format!("Cannot write file: {error}"))?;
         self.notice = format!(
             "Exported {} people, {} events and {} sources to {}.",
-            self.people.len(),
+            exported_people,
             events.len(),
             sources.len(),
             path.display()
@@ -5067,6 +5248,9 @@ impl EchelonApp {
     fn set_view(&mut self, view: MainView) {
         if self.view != view {
             self.pending_person_merge = None;
+            if view != MainView::DatabaseHealth {
+                self.pending_database_repair = false;
+            }
         }
         if self.view == MainView::Database && view != MainView::Database {
             self.pending_switch = None;
@@ -5411,6 +5595,21 @@ impl EchelonApp {
                                 )
                                 .color(pal.muted),
                             );
+                            ui.checkbox(
+                                &mut self.export_exclude_undated_deaths,
+                                "Exclude people without a recorded death date",
+                            );
+                            ui.checkbox(
+                                &mut self.export_include_private_notes,
+                                "Include private notes and research text",
+                            );
+                            ui.checkbox(
+                                &mut self.export_include_opaque_records,
+                                "Include unsupported GEDCOM records",
+                            );
+                            ui.label(egui::RichText::new(
+                                "Research checklist items are never exported. Unsupported records may contain private data. People without death dates may include deceased relatives whose death was not recorded.",
+                            ).color(pal.muted));
                             file_browser(
                                 ui,
                                 pal,
@@ -5856,6 +6055,7 @@ impl EchelonApp {
                             MainView::Review => "/ Family Tree / Relationship review",
                             MainView::ResearchQueue => "/ Family Tree / Research queue",
                             MainView::Duplicates => "/ Family Tree / Duplicate comparison",
+                            MainView::DatabaseHealth => "/ Family Tree / Database validation",
                         })
                         .color(pal.muted),
                     );
@@ -6127,6 +6327,7 @@ impl EchelonApp {
                         (MainView::Review, "Relationship review"),
                         (MainView::ResearchQueue, "Research queue"),
                         (MainView::Duplicates, "Duplicate comparison"),
+                        (MainView::DatabaseHealth, "Database validation"),
                     ] {
                         if ui.selectable_label(self.view == view, label).clicked() {
                             self.set_view(view);
@@ -6144,6 +6345,8 @@ impl EchelonApp {
                     self.draw_research_queue(ui, pal);
                 } else if self.view == MainView::Duplicates {
                     self.draw_duplicate_review(ui, pal);
+                } else if self.view == MainView::DatabaseHealth {
+                    self.draw_database_health(ui, pal);
                 } else if self.view == MainView::Tree {
                     self.draw_tree_view(ui, pal);
                 } else {

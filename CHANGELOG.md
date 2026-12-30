@@ -12,6 +12,17 @@
   warning at all. They now round-trip through a level-1 NOTE tag.
 
 ### Added
+- GEDCOM export now offers controls to omit people without a recorded death
+  date and to include private notes/research text. Living-person filtering
+  removes linked records; a separate control governs unsupported records that
+  cannot be safely inspected. Research checklist items remain local and are
+  not exported.
+- A Database validation view runs SQLite `integrity_check` and
+  `foreign_key_check`, groups broken references by table, and previews rows
+  affected by safe repair. Repair takes a full backup first, clears broken
+  optional references, and removes orphaned required rows and citations inside
+  a transaction. SQLite page corruption and unknown foreign-key shapes are
+  reported without attempting automatic edits.
 - A Duplicate comparison view compares two people side by side and previews
   field fill-ins, merged notes, family-link moves or coalesces, citations,
   facts, events, research tasks, and media links. A merge keeps the selected

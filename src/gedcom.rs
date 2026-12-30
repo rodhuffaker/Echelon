@@ -974,7 +974,178 @@ pub fn write_with_repository_data(
     facts: &[crate::Fact],
     opaque_records: &[String],
 ) -> String {
+    write_with_options(
+        people,
+        links,
+        marriages,
+        events,
+        sources,
+        repositories,
+        collections,
+        media,
+        relationship_types,
+        facts,
+        opaque_records,
+        &GedcomExportOptions {
+            include_opaque_records: true,
+            ..GedcomExportOptions::default()
+        },
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GedcomExportOptions {
+    /// Treat people without a recorded death date as living and omit them.
+    pub exclude_people_without_death_date: bool,
+    /// Include person/fact notes, source transcription and research notes,
+    /// repository notes, and media notes.
+    pub include_private_notes: bool,
+    /// Include unsupported records whose contents cannot be inspected.
+    pub include_opaque_records: bool,
+}
+
+pub fn write_with_options(
+    people: &[crate::Person],
+    links: &[(String, String)],
+    marriages: &[crate::Event],
+    events: &[crate::Event],
+    sources: &[crate::Source],
+    repositories: &[crate::Repository],
+    collections: &[crate::Collection],
+    media: &[crate::Media],
+    relationship_types: &[(String, String, String)],
+    facts: &[crate::Fact],
+    opaque_records: &[String],
+    options: &GedcomExportOptions,
+) -> String {
     use std::collections::BTreeMap;
+
+    let retained_people: std::collections::HashSet<&str> = people
+        .iter()
+        .filter(|person| {
+            !options.exclude_people_without_death_date
+                || person
+                    .death_date
+                    .as_deref()
+                    .is_some_and(|date| !date.trim().is_empty())
+        })
+        .map(|person| person.id.as_str())
+        .collect();
+    let filtered_people: Vec<_> = people
+        .iter()
+        .filter(|person| retained_people.contains(person.id.as_str()))
+        .cloned()
+        .collect();
+    let filtered_links: Vec<_> = links
+        .iter()
+        .filter(|(parent, child)| {
+            retained_people.contains(parent.as_str()) && retained_people.contains(child.as_str())
+        })
+        .cloned()
+        .collect();
+    let filtered_events: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            retained_people.contains(event.person.as_str())
+                && event
+                    .partner
+                    .as_deref()
+                    .is_none_or(|id| retained_people.contains(id))
+        })
+        .cloned()
+        .collect();
+    let filtered_marriages: Vec<_> = marriages
+        .iter()
+        .filter(|event| {
+            retained_people.contains(event.person.as_str())
+                && event
+                    .partner
+                    .as_deref()
+                    .is_none_or(|id| retained_people.contains(id))
+        })
+        .cloned()
+        .collect();
+    let filtered_facts: Vec<_> = facts
+        .iter()
+        .filter(|fact| retained_people.contains(fact.person.as_str()))
+        .cloned()
+        .collect();
+    let filtered_media: Vec<_> = media
+        .iter()
+        .filter(|item| {
+            !options.exclude_people_without_death_date
+                || item
+                    .people
+                    .iter()
+                    .all(|id| retained_people.contains(id.as_str()))
+        })
+        .cloned()
+        .collect();
+    let filtered_sources: Vec<_> = if options.exclude_people_without_death_date {
+        let mut ids = std::collections::HashSet::new();
+        for event in filtered_events.iter().chain(filtered_marriages.iter()) {
+            if let Some(id) = &event.source {
+                ids.insert(id.as_str());
+            }
+        }
+        for fact in &filtered_facts {
+            for citation in &fact.citations {
+                ids.insert(citation.source.as_str());
+            }
+        }
+        for item in &filtered_media {
+            if let Some(id) = &item.source_id {
+                ids.insert(id.as_str());
+            }
+        }
+        sources
+            .iter()
+            .filter(|source| ids.contains(source.id.as_str()))
+            .cloned()
+            .collect()
+    } else {
+        sources.to_vec()
+    };
+    let filtered_repositories: Vec<_> = repositories
+        .iter()
+        .filter(|repo| {
+            filtered_sources
+                .iter()
+                .any(|source| source.repository_id.as_deref() == Some(repo.id.as_str()))
+        })
+        .cloned()
+        .collect();
+    let filtered_collections: Vec<_> = collections
+        .iter()
+        .filter(|collection| {
+            filtered_sources
+                .iter()
+                .any(|source| source.collection_id.as_deref() == Some(collection.id.as_str()))
+        })
+        .cloned()
+        .collect();
+    let filtered_relationship_types: Vec<_> = relationship_types
+        .iter()
+        .filter(|(parent, child, _)| {
+            retained_people.contains(parent.as_str()) && retained_people.contains(child.as_str())
+        })
+        .cloned()
+        .collect();
+    let people = filtered_people.as_slice();
+    let links = filtered_links.as_slice();
+    let marriages = filtered_marriages.as_slice();
+    let events = filtered_events.as_slice();
+    let facts = filtered_facts.as_slice();
+    let media = filtered_media.as_slice();
+    let sources = filtered_sources.as_slice();
+    let repositories = filtered_repositories.as_slice();
+    let collections = filtered_collections.as_slice();
+    let relationship_types = filtered_relationship_types.as_slice();
+    let opaque_records: &[String] = if options.include_opaque_records {
+        opaque_records
+    } else {
+        &[]
+    };
 
     let sex_of: std::collections::HashMap<&str, &str> = people
         .iter()
@@ -1200,11 +1371,12 @@ pub fn write_with_repository_data(
                     }
                 }
             }
-            if let Some(note) = fact
-                .note
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
+            if options.include_private_notes
+                && let Some(note) = fact
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
             {
                 out.push_str(&format!("2 NOTE {}\n", gedcom_text_line(note)));
             }
@@ -1226,11 +1398,12 @@ pub fn write_with_repository_data(
                 }
             }
         }
-        if let Some(notes) = person
-            .notes
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
+        if options.include_private_notes
+            && let Some(notes) = person
+                .notes
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
         {
             out.push_str(&format!("1 NOTE {}\n", gedcom_text_line(notes)));
         }
@@ -1342,8 +1515,20 @@ pub fn write_with_repository_data(
             ("PUBL", source.publication.as_deref()),
             ("_REPOSITORY", source.repository.as_deref()),
             ("_DATE", source.source_date.as_deref()),
-            ("_TRANS", source.transcription.as_deref()),
-            ("_NOTES", source.research_notes.as_deref()),
+            (
+                "_TRANS",
+                options
+                    .include_private_notes
+                    .then_some(source.transcription.as_deref())
+                    .flatten(),
+            ),
+            (
+                "_NOTES",
+                options
+                    .include_private_notes
+                    .then_some(source.research_notes.as_deref())
+                    .flatten(),
+            ),
             ("_QUALITY", source.quality.as_deref()),
         ] {
             if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
@@ -1381,7 +1566,13 @@ pub fn write_with_repository_data(
         for (tag, value) in [
             ("WWW", repository.url.as_deref()),
             ("PHON", repository.contact.as_deref()),
-            ("NOTE", repository.notes.as_deref()),
+            (
+                "NOTE",
+                options
+                    .include_private_notes
+                    .then_some(repository.notes.as_deref())
+                    .flatten(),
+            ),
             ("ADDR", repository.address.as_deref()),
         ] {
             if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
@@ -1424,7 +1615,13 @@ pub fn write_with_repository_data(
             ("TITL", item.caption.as_deref()),
             ("_DATE", item.media_date.as_deref()),
             ("_PLAC", item.place.as_deref()),
-            ("_NOTE", item.notes.as_deref()),
+            (
+                "_NOTE",
+                options
+                    .include_private_notes
+                    .then_some(item.notes.as_deref())
+                    .flatten(),
+            ),
         ] {
             if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
                 out.push_str(&format!("1 {tag} {}\n", gedcom_text_line(value)));

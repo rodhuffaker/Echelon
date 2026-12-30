@@ -32,6 +32,26 @@ pub struct PersonMergePreview {
     pub blockers: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignKeyViolation {
+    pub table: String,
+    pub rowid: Option<i64>,
+    pub parent_table: String,
+    pub constraint_index: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatabaseValidationReport {
+    pub integrity_messages: Vec<String>,
+    pub foreign_key_violations: Vec<ForeignKeyViolation>,
+}
+
+impl DatabaseValidationReport {
+    pub fn is_clean(&self) -> bool {
+        self.integrity_messages == ["ok"] && self.foreign_key_violations.is_empty()
+    }
+}
+
 pub struct Store {
     pub(crate) connection: Connection,
     pub(crate) database_path: PathBuf,
@@ -916,6 +936,101 @@ impl Store {
             tx.commit()?;
             Ok(())
         })
+    }
+
+    pub fn validate_database(&self) -> rusqlite::Result<DatabaseValidationReport> {
+        database_validation_report(&self.connection)
+    }
+
+    /// Make the supported safe reference repairs after taking a full snapshot.
+    /// Corrupt SQLite pages and unknown FK shapes are reported without edits.
+    pub fn repair_database_references(&mut self) -> rusqlite::Result<PathBuf> {
+        let backup = self.backup_now()?;
+        let before = self.validate_database()?;
+        if before.integrity_messages != ["ok"] {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "SQLite integrity check failed; the database was not repaired. The backup was retained.".into(),
+            ));
+        }
+        if before.foreign_key_violations.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "No broken references were found to repair. The backup was retained.".into(),
+            ));
+        }
+        const REPAIRABLE: [&str; 10] = [
+            "alias",
+            "parent_child",
+            "parent_child_source",
+            "event",
+            "fact",
+            "fact_source",
+            "fact_place",
+            "research_item",
+            "source",
+            "collection",
+        ];
+        let unsupported = before
+            .foreign_key_violations
+            .iter()
+            .filter(|violation| {
+                !REPAIRABLE.contains(&violation.table.as_str())
+                    && violation.table != "media"
+                    && violation.table != "media_person"
+            })
+            .map(|violation| violation.table.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        if !unsupported.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "Repair is not available for foreign-key violations in: {}. The backup was retained and no changes were made.",
+                unsupported.into_iter().collect::<Vec<_>>().join(", ")
+            )));
+        }
+
+        let tx = self.connection.savepoint()?;
+        tx.execute_batch(
+            "DELETE FROM alias WHERE NOT EXISTS (SELECT 1 FROM person WHERE person.id=alias.person_id);
+             DELETE FROM parent_child
+             WHERE NOT EXISTS (SELECT 1 FROM person WHERE person.id=parent_child.parent_id)
+                OR NOT EXISTS (SELECT 1 FROM person WHERE person.id=parent_child.child_id);
+             DELETE FROM event WHERE NOT EXISTS (SELECT 1 FROM person WHERE person.id=event.person_id);
+             UPDATE event SET partner_id=NULL WHERE partner_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM person WHERE person.id=event.partner_id);
+             UPDATE event SET source_id=NULL WHERE source_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM source WHERE source.id=event.source_id);
+             DELETE FROM fact WHERE NOT EXISTS (SELECT 1 FROM person WHERE person.id=fact.person_id);
+             DELETE FROM research_item WHERE NOT EXISTS (SELECT 1 FROM person WHERE person.id=research_item.person_id);
+             UPDATE research_item SET related_person_id=NULL WHERE related_person_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM person WHERE person.id=research_item.related_person_id);
+             UPDATE research_item SET source_id=NULL WHERE source_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM source WHERE source.id=research_item.source_id);
+             UPDATE source SET repository_id=NULL WHERE repository_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM repository WHERE repository.id=source.repository_id);
+             UPDATE source SET collection_id=NULL WHERE collection_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM collection WHERE collection.id=source.collection_id);
+             UPDATE collection SET repository_id=NULL WHERE repository_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM repository WHERE repository.id=collection.repository_id);
+             UPDATE media SET source_id=NULL WHERE source_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM source WHERE source.id=media.source_id);
+             DELETE FROM media_person
+             WHERE NOT EXISTS (SELECT 1 FROM media WHERE media.id=media_person.media_id)
+                OR NOT EXISTS (SELECT 1 FROM person WHERE person.id=media_person.person_id);
+             DELETE FROM fact_source
+             WHERE NOT EXISTS (SELECT 1 FROM fact WHERE fact.id=fact_source.fact_id)
+                OR NOT EXISTS (SELECT 1 FROM source WHERE source.id=fact_source.source_id);
+             DELETE FROM fact_place
+             WHERE NOT EXISTS (SELECT 1 FROM fact WHERE fact.id=fact_place.fact_id);
+             DELETE FROM parent_child_source
+             WHERE NOT EXISTS (SELECT 1 FROM parent_child WHERE parent_child.parent_id=parent_child_source.parent_id AND parent_child.child_id=parent_child_source.child_id)
+                OR NOT EXISTS (SELECT 1 FROM source WHERE source.id=parent_child_source.source_id);",
+        )?;
+        let after = database_validation_report(&tx)?;
+        if after.integrity_messages != ["ok"] || !after.foreign_key_violations.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "Safe repairs did not clear every database error; all repair changes were rolled back and the backup was retained.".into(),
+            ));
+        }
+        tx.commit()?;
+        Ok(backup)
     }
 
     /// Import a parsed GEDCOM tree into this database in one transaction.
@@ -2926,6 +3041,30 @@ impl Store {
 
 fn clean_optional(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn database_validation_report(
+    connection: &Connection,
+) -> rusqlite::Result<DatabaseValidationReport> {
+    let mut integrity_statement = connection.prepare("PRAGMA integrity_check")?;
+    let integrity_messages = integrity_statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut foreign_key_statement = connection.prepare("PRAGMA foreign_key_check")?;
+    let foreign_key_violations = foreign_key_statement
+        .query_map([], |row| {
+            Ok(ForeignKeyViolation {
+                table: row.get(0)?,
+                rowid: row.get(1)?,
+                parent_table: row.get(2)?,
+                constraint_index: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(DatabaseValidationReport {
+        integrity_messages,
+        foreign_key_violations,
+    })
 }
 
 /// Cleans an optional source quality value and rejects anything outside the

@@ -906,6 +906,34 @@ fn person_merge_coalesces_identical_family_links_and_unions_citations() {
 }
 
 #[test]
+fn database_repair_creates_backup_then_removes_orphan_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repair.ech");
+    let mut store = Store::open(&path).unwrap();
+    store.add_person("Valid person", None).unwrap();
+    drop(store);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         INSERT INTO alias(person_id, value) VALUES (999, 'Orphan alias');
+         INSERT INTO event(kind, person_id) VALUES ('Census', 999);",
+    )
+    .unwrap();
+    drop(raw);
+
+    let mut store = Store::open_existing(&path).unwrap();
+    let report = store.validate_database().unwrap();
+    assert_eq!(report.integrity_messages, ["ok"]);
+    assert_eq!(report.foreign_key_violations.len(), 2);
+    assert!(!report.is_clean());
+    let backup = store.repair_database_references().unwrap();
+    assert!(backup.exists());
+    assert!(store.validate_database().unwrap().is_clean());
+    assert_eq!(store.load_people().unwrap().len(), 1);
+    assert!(store.load_events().unwrap().is_empty());
+}
+
+#[test]
 fn events_and_sources_survive_reopen_with_citations_and_marriage_partner() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.ech");

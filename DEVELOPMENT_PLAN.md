@@ -182,9 +182,10 @@ record what it proves, and mark the question resolved with a traceable history.
       candidates before writing to a database.
 - [x] Add duplicate comparison and a merge workflow that previews field,
       relationship, citation, and media changes before commit.
-- [ ] Add database validation and repair tools with a backup before repair.
-- [ ] Add export privacy controls, especially for living people and private
-      notes/research data.
+- [x] Add database validation and repair tools with a backup before repair.
+- [x] Add export privacy controls for people without recorded death dates and
+      private notes/research text; filtered exports omit linked details and
+      opaque GEDCOM records that cannot be inspected safely.
 
 **Exit criteria:** representative GEDCOM fixtures round-trip with no silent
 loss; import and merge show their effects before commit and can be undone or
