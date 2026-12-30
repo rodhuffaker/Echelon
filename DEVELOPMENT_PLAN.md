@@ -101,12 +101,14 @@ small set of fields and one-source events.
       year-only) while preserving the raw date string.
 - [x] Add structured places with hierarchy and coordinates while preserving
       the original place text.
-- [ ] Show conflicting facts and their citations together on a profile.
+- [x] Show conflicting facts and their citations together on a profile.
 
 **Exit criteria:** a user can record two conflicting birth claims, cite each
 from different sources, and see both claims and their evidence without data
 being overwritten. The current profile workflow meets this criterion; GEDCOM
 fact and enriched-source round-tripping remain scheduled for Milestone 5.
+
+**Milestone 2 complete.**
 
 ### Milestone 3 — Relationships and family structure
 
@@ -203,21 +205,15 @@ research and cite facts, produce a report, and upgrade without losing data.
 
 ## Immediate next work
 
-Milestone 1's automated checks and formatting baseline are complete. The manual
-smoke checklist is ready for a desktop release pass. Milestone 2 has started
-with a general fact record and multiple citations per fact. The current slice
-adds searchable claims and a Facts profile workflow without changing the
-existing vital-details fields. Storage, source-deletion cleanup, undo/redo,
-search, and adding a sourced claim through the profile have regression
-coverage. Source metadata, fact conclusion status, date qualifiers, structured
-place details, and a source-quality classification (original, derivative,
-authored, uncertain, or unspecified, kept separate from the free-text source
-type) are now editable. Only one Milestone 2 item remains:
-showing conflicting facts and their citations grouped together on a profile
-(today they list in creation order, not grouped by kind). GEDCOM fact and
-enriched source round-tripping is tracked under Milestone 5; export currently
-stops when facts or enriched source metadata — now including quality — are
-present.
+Milestone 1 and Milestone 2 are both complete. Facts profile claims are now
+grouped by kind, in order of each kind's first appearance, with a flagged
+heading when more than one claim of the same kind exists, so conflicting
+claims and their citations stay adjacent instead of listing in plain creation
+order. GEDCOM fact and enriched source round-tripping remains tracked under
+Milestone 5; export still stops when facts or enriched source metadata are
+present. Work now moves to Milestone 3 — relationship types and family
+structure (biological/adoptive/step/foster/guardian links, partnership types
+beyond a single spouse label, and relationship validation).
 
 ## Scope boundary
 

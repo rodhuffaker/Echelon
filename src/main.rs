@@ -2480,7 +2480,29 @@ impl EchelonApp {
             if facts.is_empty() {
                 ui.label("No claims recorded here yet. Existing vital details remain on Overview.");
             }
+            let grouped_facts = group_facts_by_kind(&facts);
+            let mut kind_counts: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
             for fact in &facts {
+                *kind_counts.entry(fact.kind.as_str()).or_insert(0) += 1;
+            }
+            let mut last_kind: Option<&str> = None;
+            for fact in grouped_facts.iter().copied() {
+                let count = kind_counts[fact.kind.as_str()];
+                if last_kind != Some(fact.kind.as_str()) {
+                    last_kind = Some(fact.kind.as_str());
+                    if count > 1 {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} — {count} conflicting claims on record",
+                                fact.kind
+                            ))
+                            .strong()
+                            .color(pal.accent_deep),
+                        );
+                    }
+                }
                 ui.separator();
                 if self.editing_fact.as_deref() == Some(fact.id.as_str()) {
                     ui.horizontal_wrapped(|ui| {
@@ -4541,6 +4563,24 @@ fn clean_fact_text(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+/// Group facts by kind, in order of each kind's first appearance, keeping each
+/// group's facts in their original (creation) order. This keeps conflicting
+/// claims of the same kind adjacent on a profile instead of scattered among
+/// unrelated facts.
+fn group_facts_by_kind(facts: &[echelon::Fact]) -> Vec<&echelon::Fact> {
+    let mut kind_order: Vec<&str> = Vec::new();
+    for fact in facts {
+        let kind = fact.kind.as_str();
+        if !kind_order.contains(&kind) {
+            kind_order.push(kind);
+        }
+    }
+    kind_order
+        .iter()
+        .flat_map(|kind| facts.iter().filter(move |fact| fact.kind == *kind))
+        .collect()
+}
+
 fn fact_search_text(fact: &echelon::Fact) -> String {
     let mut values = vec![
         Some(fact.kind.as_str()),
@@ -5239,6 +5279,39 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_fact(id: &str, kind: &str) -> echelon::Fact {
+        echelon::Fact {
+            id: id.to_owned(),
+            person: "P1".to_owned(),
+            kind: kind.to_owned(),
+            value: None,
+            date: None,
+            date_qualifier: "Exact".to_owned(),
+            place: None,
+            structured_place: None,
+            note: None,
+            status: "Working".to_owned(),
+            citations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn group_facts_by_kind_clusters_conflicting_claims_by_first_appearance() {
+        let facts = vec![
+            test_fact("F1", "Birth"),
+            test_fact("F2", "Residence"),
+            test_fact("F3", "Birth"),
+            test_fact("F4", "Death"),
+            test_fact("F5", "Residence"),
+        ];
+        let grouped = group_facts_by_kind(&facts);
+        let ids: Vec<&str> = grouped.iter().map(|fact| fact.id.as_str()).collect();
+        // Birth appeared first (F1), so both Birth claims lead, in their
+        // original relative order; Residence (first seen as F2) follows with
+        // its two claims together; Death, seen only once, comes last.
+        assert_eq!(ids, ["F1", "F3", "F2", "F5", "F4"]);
+    }
 
     #[test]
     fn recent_edits_screen_lists_details_and_undoes_redoes_selected_ranges() {

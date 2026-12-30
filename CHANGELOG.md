@@ -10,6 +10,11 @@
   `fact_place` table creation is likewise idempotent.
 
 ### Added
+- Facts profile claims are grouped by kind, in order of each kind's first
+  recorded appearance, with a flagged heading ("N conflicting claims on
+  record") whenever more than one claim shares a kind, so conflicting claims
+  and their citations stay together instead of listing in plain creation
+  order. Completes Milestone 2.
 - A source-quality classification (Original, Derivative, Authored, Uncertain,
   or unspecified) on the Sources tab, kept separate from the free-text source
   type and from the title/detail wording the user entered. GEDCOM export stops
