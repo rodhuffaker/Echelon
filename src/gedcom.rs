@@ -987,6 +987,7 @@ pub fn write_with_repository_data(
         facts,
         opaque_records,
         &GedcomExportOptions {
+            include_private_notes: true,
             include_opaque_records: true,
             ..GedcomExportOptions::default()
         },
@@ -1106,24 +1107,32 @@ pub fn write_with_options(
     } else {
         sources.to_vec()
     };
-    let filtered_repositories: Vec<_> = repositories
-        .iter()
-        .filter(|repo| {
-            filtered_sources
-                .iter()
-                .any(|source| source.repository_id.as_deref() == Some(repo.id.as_str()))
-        })
-        .cloned()
-        .collect();
-    let filtered_collections: Vec<_> = collections
-        .iter()
-        .filter(|collection| {
-            filtered_sources
-                .iter()
-                .any(|source| source.collection_id.as_deref() == Some(collection.id.as_str()))
-        })
-        .cloned()
-        .collect();
+    let filtered_repositories: Vec<_> = if options.exclude_people_without_death_date {
+        repositories
+            .iter()
+            .filter(|repo| {
+                filtered_sources
+                    .iter()
+                    .any(|source| source.repository_id.as_deref() == Some(repo.id.as_str()))
+            })
+            .cloned()
+            .collect()
+    } else {
+        repositories.to_vec()
+    };
+    let filtered_collections: Vec<_> = if options.exclude_people_without_death_date {
+        collections
+            .iter()
+            .filter(|collection| {
+                filtered_sources
+                    .iter()
+                    .any(|source| source.collection_id.as_deref() == Some(collection.id.as_str()))
+            })
+            .cloned()
+            .collect()
+    } else {
+        collections.to_vec()
+    };
     let filtered_relationship_types: Vec<_> = relationship_types
         .iter()
         .filter(|(parent, child, _)| {

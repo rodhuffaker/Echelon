@@ -536,7 +536,7 @@ impl EchelonApp {
             database_validation_report: None,
             pending_database_repair: false,
             export_name: "echelon-export.ged".to_owned(),
-            export_exclude_undated_deaths: true,
+            export_exclude_undated_deaths: false,
             export_include_private_notes: false,
             export_include_opaque_records: false,
             tree_export_name: "family-tree.svg".to_owned(),
@@ -10372,6 +10372,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notes.ech");
         let mut app = EchelonApp::open(&path);
+        app.export_exclude_undated_deaths = false;
+        app.export_include_private_notes = true;
         app.new_name = "Pat".into();
         app.save_person();
         let person_id = app.selected_id.clone().unwrap();
