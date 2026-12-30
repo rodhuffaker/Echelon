@@ -760,6 +760,63 @@ fn spouse_links_persist_reject_invalid_pairs_and_unlink_without_affecting_family
 }
 
 #[test]
+fn partnership_type_defaults_round_trips_and_rejects_values_outside_the_fixed_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("partnerships.ech")).unwrap();
+    let a = store.add_person("Alex", None).unwrap();
+    let b = store.add_person("Blair", None).unwrap();
+    let c = store.add_person("Casey", None).unwrap();
+
+    let default_marriage = store.link_spouses(&a.id, &b.id, None, None).unwrap();
+    assert_eq!(
+        default_marriage.partnership_type.as_deref(),
+        Some("Marriage")
+    );
+
+    let civil_union = store
+        .link_spouses_with_type(&a.id, &c.id, Some("2010"), None, "Civil union")
+        .unwrap();
+    assert_eq!(civil_union.partnership_type.as_deref(), Some("Civil union"));
+
+    assert!(
+        store
+            .link_spouses_with_type(&b.id, &c.id, None, None, "Made up")
+            .is_err()
+    );
+    // A rejected insert must not have created a stray marriage link.
+    assert_eq!(store.load_marriages().unwrap().len(), 2);
+
+    store
+        .set_partnership_type(&civil_union.id, "Religious union")
+        .unwrap();
+    let reloaded = store
+        .load_marriages()
+        .unwrap()
+        .into_iter()
+        .find(|event| event.id == civil_union.id)
+        .unwrap();
+    assert_eq!(
+        reloaded.partnership_type.as_deref(),
+        Some("Religious union")
+    );
+
+    assert!(
+        store
+            .set_partnership_type(&civil_union.id, "Made up")
+            .is_err()
+    );
+
+    store.undo().unwrap();
+    let reloaded = store
+        .load_marriages()
+        .unwrap()
+        .into_iter()
+        .find(|event| event.id == civil_union.id)
+        .unwrap();
+    assert_eq!(reloaded.partnership_type.as_deref(), Some("Civil union"));
+}
+
+#[test]
 fn marriage_gedcom_round_trip_keeps_childless_couples_dates_and_shared_children() {
     let dir = tempfile::tempdir().unwrap();
     let mut original = Store::open(&dir.path().join("original.ech")).unwrap();
@@ -839,7 +896,7 @@ fn stale_schema_version_with_new_columns_upgrades_without_losing_profile_data() 
     let version: i64 = raw
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
     store.undo().unwrap();
     assert!(store.load_research_items(&person.id).unwrap().is_empty());
 }
@@ -900,7 +957,7 @@ fn schema_v3_v7_and_v8_databases_upgrade_and_remain_reopenable() {
         let actual: i64 = raw
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(actual, 17);
+        assert_eq!(actual, 18);
     }
 }
 

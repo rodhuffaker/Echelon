@@ -19,7 +19,7 @@ details, life events, sources, one source citation per event, searchable facts
 with multiple citations, per-person notes and research checklists, search,
 ancestor/descendant tree view, GEDCOM
 import/export, undo/redo, backups, themes, and SVG tree export. The latest
-test run passed 99 tests with 1 ignored.
+test run passed 108 tests with 1 ignored.
 
 The main limitations are structural: facts and citations are still relatively
 simple, dates and places are mostly free text, GEDCOM support is a focused
@@ -117,7 +117,7 @@ fact and enriched-source round-tripping remain scheduled for Milestone 5.
 - [x] Add relationship types for biological, adoptive, step, foster, guardian,
       and other parent-child relationships.
 - [x] Record relationship dates, places, notes, and citations.
-- [ ] Support partnerships beyond a single spouse label, including civil,
+- [x] Support partnerships beyond a single spouse label, including civil,
       religious, informal, and unknown-status unions with dates and evidence.
 - [ ] Display half-siblings, step-relatives, multiple parents, and multiple
       partnerships without implying a biological relationship where none is
@@ -216,10 +216,15 @@ relationship type is present, the same guard already used for facts and
 enriched source metadata. Relationship date, place, and note (schema v17) and
 multiple source citations per relationship are also editable from the Family
 tab, mirroring the Facts tab's citation workflow; citations cascade-delete
-with their source or their relationship link. Remaining Milestone 3 items:
-partnership types beyond a single spouse label, display rules for
-half-siblings and multiple partnerships, and a relationship validation/review
-screen.
+with their source or their relationship link. Marriages now carry a
+partnership type (Marriage, Civil union, Religious union, Informal, or
+Unknown; schema v18), editable from the Spouses & marriage card, where it
+displays next to the link. Existing marriages default to Marriage. GEDCOM
+export stops whenever a non-Marriage partnership type is present, the same
+guard pattern used for relationship types, facts, and enriched source
+metadata, until GEDCOM's spouse-record round-trip is built under Milestone 5.
+Remaining Milestone 3 items: display rules for half-siblings and multiple
+partnerships, and a relationship validation/review screen.
 
 ## Scope boundary
 

@@ -78,7 +78,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
             ),
             (
                 "event",
-                "id,kind,person_id,partner_id,date,place,source_id",
+                "id,kind,person_id,partner_id,date,place,source_id,partnership_type",
                 "id",
             ),
             ("research_item", "id,person_id,text,done", "id"),
@@ -145,7 +145,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 ("DELETE", insert("OLD"), delete("OLD")),
                 ("UPDATE", update("OLD", "NEW"), update("NEW", "OLD")),
             ] {
-                if trigger_version < 9 {
+                if trigger_version < 10 {
                     connection.execute_batch(&format!(
                         "DROP TRIGGER IF EXISTS _undo_{table}_{operation};"
                     ))?;
@@ -161,7 +161,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 ))?;
             }
         }
-        connection.execute("UPDATE _undo_meta SET trigger_version=9 WHERE id=1", [])?;
+        connection.execute("UPDATE _undo_meta SET trigger_version=10 WHERE id=1", [])?;
         connection.execute_batch("COMMIT;")
     })();
     if result.is_err() {
@@ -254,6 +254,7 @@ fn change_description(table: &str, operation: &str) -> String {
                     ("date", "Date"),
                     ("place", "Place"),
                     ("source_id", "Source ID"),
+                    ("partnership_type", "Partnership type"),
                 ]));
             }
             text

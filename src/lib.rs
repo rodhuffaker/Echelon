@@ -50,6 +50,10 @@ pub struct Event {
     pub date: Option<String>,
     pub place: Option<String>,
     pub source: Option<String>,
+    /// Only meaningful on a partner-linked (marriage-like) event: Marriage,
+    /// Civil union, Religious union, Informal, or Unknown. `None` means
+    /// Marriage, the only kind recorded before this field existed.
+    pub partnership_type: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

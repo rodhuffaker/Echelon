@@ -38,6 +38,9 @@ struct EchelonApp {
     spouse_query: PersonPickerState,
     marriage_date: String,
     marriage_place: String,
+    new_partnership_type: String,
+    editing_partnership: Option<String>,
+    editing_partnership_type: String,
     pending_marriage_unlink: Option<String>,
     query: String,
     new_name: String,
@@ -221,6 +224,9 @@ impl EchelonApp {
             spouse_query: PersonPickerState::default(),
             marriage_date: String::new(),
             marriage_place: String::new(),
+            new_partnership_type: "Marriage".into(),
+            editing_partnership: None,
+            editing_partnership_type: "Marriage".into(),
             pending_marriage_unlink: None,
             notice,
             query: String::new(),
@@ -1000,6 +1006,21 @@ impl EchelonApp {
                 "GEDCOM export stopped: the current export path cannot preserve the recorded relationship type on {non_biological_count} parent/child link(s) (adoptive, step, foster, guardian, or other). The database was not changed."
             ));
         }
+        let non_marriage_partnership_count = self
+            .marriages
+            .iter()
+            .filter(|marriage| {
+                marriage
+                    .partnership_type
+                    .as_deref()
+                    .is_some_and(|kind| kind != "Marriage")
+            })
+            .count();
+        if non_marriage_partnership_count > 0 {
+            return Err(format!(
+                "GEDCOM export stopped: the current export path cannot preserve the recorded partnership type on {non_marriage_partnership_count} spouse link(s) (civil union, religious union, informal, or unknown). The database was not changed."
+            ));
+        }
         let text = echelon::gedcom::write_with_data(
             &self.people,
             &self.links,
@@ -1303,11 +1324,12 @@ impl EchelonApp {
         let Some(store) = self.store.as_mut() else {
             return;
         };
-        match store.link_spouses(
+        match store.link_spouses_with_type(
             person,
             spouse,
             Some(&self.marriage_date),
             Some(&self.marriage_place),
+            &self.new_partnership_type,
         ) {
             Ok(marriage) => {
                 self.marriages.push(marriage);
@@ -1315,6 +1337,7 @@ impl EchelonApp {
                 self.selected_spouse = None;
                 self.marriage_date.clear();
                 self.marriage_place.clear();
+                self.new_partnership_type = "Marriage".into();
                 self.notice = "Spouse relationship saved.".into();
             }
             Err(error) => self.notice = format!("Spouse not linked: {error}"),
@@ -1393,6 +1416,7 @@ impl EchelonApp {
         self.spouse_query.clear();
         self.marriage_date.clear();
         self.marriage_place.clear();
+        self.new_partnership_type = "Marriage".into();
         self.pending_marriage_unlink = None;
     }
 
@@ -1401,6 +1425,7 @@ impl EchelonApp {
         let mut navigate = None;
         let mut link = None;
         let mut unlink = false;
+        let mut save_partnership = None;
         card_frame(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.heading("Spouses & marriage");
@@ -1411,13 +1436,34 @@ impl EchelonApp {
                     else { None };
                 let Some(spouse) = spouse.and_then(|id| self.people.iter().find(|p| p.id == id)) else { continue; };
                 found = true;
+                let kind = marriage.partnership_type.as_deref().unwrap_or("Marriage");
+                let editing = self.editing_partnership.as_deref() == Some(marriage.id.as_str());
                 ui.horizontal_wrapped(|ui| {
                     if ui.link(egui::RichText::new(&spouse.name).size(18.0)).clicked() { navigate = Some(spouse.id.clone()); }
-                    ui.label("Spouse");
+                    ui.label(kind);
                     if let Some(date) = &marriage.date { ui.label(date); }
                     if let Some(place) = &marriage.place { ui.label(place); }
+                    if ui.small_button("Edit type").clicked() {
+                        self.editing_partnership = Some(marriage.id.clone());
+                        self.editing_partnership_type = kind.to_owned();
+                    }
                     if ui.small_button("Unlink…").clicked() { self.pending_marriage_unlink = Some(marriage.id.clone()); }
                 });
+                if editing {
+                    ui.horizontal(|ui| {
+                        partnership_type_picker(
+                            ui,
+                            ("edit_partnership_type", &marriage.id),
+                            &mut self.editing_partnership_type,
+                        );
+                        if ui.small_button("Save").clicked() {
+                            save_partnership = Some(marriage.id.clone());
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            self.editing_partnership = None;
+                        }
+                    });
+                }
                 if self.pending_marriage_unlink.as_deref() == Some(marriage.id.as_str()) {
                     ui.label(format!("Remove the marriage link to {}? Both people remain saved; this marriage's date, place and citation link will be removed.", spouse.name));
                     ui.horizontal(|ui| {
@@ -1456,6 +1502,7 @@ impl EchelonApp {
                     &mut self.selected_spouse, &mut self.spouse_query);
                 ui.add(egui::TextEdit::singleline(&mut self.marriage_date).hint_text("Marriage date (optional, as recorded)"));
                 ui.add(egui::TextEdit::singleline(&mut self.marriage_place).hint_text("Marriage place (optional)"));
+                partnership_type_picker(ui, "new_partnership_type", &mut self.new_partnership_type);
                 if ui.add_enabled(self.store.is_some() && self.selected_spouse.is_some(), egui::Button::new("Link spouse")).clicked() {
                     link = self.selected_spouse.clone();
                 }
@@ -1466,6 +1513,20 @@ impl EchelonApp {
         }
         if unlink {
             self.confirm_marriage_unlink();
+        }
+        if let Some(id) = save_partnership {
+            if let Some(store) = self.store.as_mut() {
+                match store.set_partnership_type(&id, &self.editing_partnership_type) {
+                    Ok(()) => {
+                        if let Some(marriage) = self.marriages.iter_mut().find(|m| m.id == id) {
+                            marriage.partnership_type = Some(self.editing_partnership_type.clone());
+                        }
+                        self.editing_partnership = None;
+                        self.notice = "Partnership type updated.".into();
+                    }
+                    Err(error) => self.notice = format!("Partnership type not saved: {error}"),
+                }
+            }
         }
         if let Some(id) = navigate {
             self.select_person(id);
@@ -4550,6 +4611,27 @@ fn relationship_type_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, kind: &
     });
 }
 
+const PARTNERSHIP_TYPES: [&str; 5] = [
+    "Marriage",
+    "Civil union",
+    "Religious union",
+    "Informal",
+    "Unknown",
+];
+
+fn partnership_type_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, kind: &mut String) {
+    ui.horizontal(|ui| {
+        ui.label("Partnership type");
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(kind.as_str())
+            .show_ui(ui, |ui| {
+                for value in PARTNERSHIP_TYPES {
+                    ui.selectable_value(kind, value.to_owned(), value);
+                }
+            });
+    });
+}
+
 fn fact_status_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, status: &mut String) {
     ui.horizontal(|ui| {
         ui.label("Conclusion status");
@@ -5828,6 +5910,7 @@ mod tests {
             date: date.map(str::to_owned),
             place: None,
             source: None,
+            partnership_type: None,
         };
         let mut events = vec![
             event("E1", Some("15 MAR 1875")),
@@ -6724,6 +6807,121 @@ mod tests {
     }
 
     #[test]
+    fn spouses_card_links_a_partnership_with_a_type_and_lets_the_type_be_edited() {
+        fn labels(shape: &egui::epaint::Shape, output: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => output.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        labels(shape, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn frame(
+            ctx: &egui::Context,
+            app: &mut EchelonApp,
+            events: Vec<egui::Event>,
+        ) -> Vec<(String, egui::Pos2)> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 2200.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_app(ui),
+            );
+            let mut text = Vec::new();
+            for shape in &output.shapes {
+                labels(&shape.shape, &mut text);
+            }
+            text
+        }
+        fn click(ctx: &egui::Context, app: &mut EchelonApp, pos: egui::Pos2) {
+            for pressed in [true, false] {
+                frame(
+                    ctx,
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        }
+        fn find(text: &[(String, egui::Pos2)], label: &str) -> egui::Pos2 {
+            text.iter()
+                .find(|(found, _)| found == label)
+                .unwrap_or_else(|| panic!("label {label:?} not found in {text:?}"))
+                .1
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("partnership-ui.ech"));
+        app.new_name = "Alex".into();
+        app.save_person();
+        let a = app.selected_id.clone().unwrap();
+        app.new_name = "Blair".into();
+        app.save_person();
+        let b = app.selected_id.clone().unwrap();
+        app.selected_id = Some(a.clone());
+        app.profile_tab = ProfileTab::Family;
+
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Palette::default_theme());
+        let text = frame(&ctx, &mut app, vec![]);
+        click(
+            &ctx,
+            &mut app,
+            find(&text, "Link a spouse / marriage details"),
+        );
+        app.selected_spouse = Some(b.clone());
+        app.new_partnership_type = "Civil union".into();
+        // Let the collapsing header's open animation settle before reading its contents.
+        for _ in 0..10 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        let text = frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, find(&text, "Link spouse"));
+
+        let marriages = app.store.as_ref().unwrap().load_marriages().unwrap();
+        assert_eq!(marriages.len(), 1);
+        assert_eq!(
+            marriages[0].partnership_type.as_deref(),
+            Some("Civil union")
+        );
+        let text = frame(&ctx, &mut app, vec![]);
+        assert!(text.iter().any(|(label, _)| label == "Civil union"));
+
+        click(&ctx, &mut app, find(&text, "Edit type"));
+        assert_eq!(app.editing_partnership, Some(marriages[0].id.clone()));
+        app.editing_partnership_type = "Religious union".into();
+        let text = frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, find(&text, "Save"));
+
+        let marriages = app.store.as_ref().unwrap().load_marriages().unwrap();
+        assert_eq!(
+            marriages[0].partnership_type.as_deref(),
+            Some("Religious union")
+        );
+        assert!(app.editing_partnership.is_none());
+        let text = frame(&ctx, &mut app, vec![]);
+        assert!(text.iter().any(|(label, _)| label == "Religious union"));
+    }
+
+    #[test]
     fn person_picker_stays_open_for_filter_clicks_and_typing_then_selects_result() {
         fn frame(
             ctx: &egui::Context,
@@ -6968,6 +7166,40 @@ mod tests {
             .unwrap()
             .set_relationship_type(&parent, &child, "Biological")
             .unwrap();
+        app.export_gedcom_file(&target).unwrap();
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn gedcom_export_stops_when_a_non_marriage_partnership_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("civil-union.ech");
+        let mut app = EchelonApp::open(&path);
+        app.new_name = "Alex".into();
+        app.save_person();
+        let a = app.selected_id.clone().unwrap();
+        app.new_name = "Blair".into();
+        app.save_person();
+        let b = app.selected_id.clone().unwrap();
+        let marriage = app
+            .store
+            .as_mut()
+            .unwrap()
+            .link_spouses_with_type(&a, &b, None, None, "Civil union")
+            .unwrap();
+        app.marriages.push(marriage.clone());
+        let target = dir.path().join("civil-union.ged");
+        let error = app.export_gedcom_file(&target).unwrap_err();
+        assert!(error.contains("partnership type"), "{error}");
+        assert!(!target.exists());
+
+        // A plain marriage still exports normally.
+        app.store
+            .as_mut()
+            .unwrap()
+            .set_partnership_type(&marriage.id, "Marriage")
+            .unwrap();
+        app.marriages[0].partnership_type = Some("Marriage".into());
         app.export_gedcom_file(&target).unwrap();
         assert!(target.exists());
     }

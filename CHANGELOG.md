@@ -10,6 +10,14 @@
   `fact_place` table creation is likewise idempotent.
 
 ### Added
+- Marriages carry a partnership type (Marriage, Civil union, Religious union,
+  Informal, or Unknown), chosen when linking a spouse and editable afterward
+  from the Spouses & marriage card; non-Marriage types show beside the link.
+  Existing marriages default to Marriage. Schema v18 adds the field; the undo
+  history now tracks changes to it. GEDCOM export stops while a non-Marriage
+  partnership type is present, the same guard already used for parent/child
+  relationship types, facts, and enriched source metadata, since the current
+  export path has no field to carry it, tracked under Milestone 5.
 - Parent/child links carry a date, place, note, and multiple source
   citations, editable from the Family tab alongside the relationship type,
   mirroring the Facts tab's citation workflow. Schema v17 adds the fields

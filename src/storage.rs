@@ -55,7 +55,7 @@ impl Store {
         check.prepare("SELECT id, name, birth_place FROM person LIMIT 0")?;
         check.prepare("SELECT parent_id, child_id FROM parent_child LIMIT 0")?;
         let version: i64 = check.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 17 {
+        if version > 18 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
@@ -71,13 +71,13 @@ impl Store {
         }
         let connection = Connection::open(path)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 17 {
+        if version > 18 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
         }
         // Preserve the original file before any schema upgrade.
-        if version < 17 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
+        if version < 18 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
             crate::safety::create_backup(&connection, path)?;
         }
         connection.execute_batch(
@@ -410,6 +410,24 @@ impl Store {
                     );",
                 )?;
                 connection.execute_batch("PRAGMA user_version = 17; COMMIT;")
+            })()
+            .or_else(|error| {
+                let _ = connection.execute_batch("ROLLBACK;");
+                Err(error)
+            })?;
+        }
+        if version < 18 {
+            (|| -> rusqlite::Result<()> {
+                connection.execute_batch("BEGIN IMMEDIATE;")?;
+                ensure_column(
+                    &connection,
+                    "event",
+                    "partnership_type",
+                    "ALTER TABLE event ADD COLUMN partnership_type TEXT
+                        CHECK (partnership_type IS NULL OR partnership_type IN
+                            ('Marriage','Civil union','Religious union','Informal','Unknown'));",
+                )?;
+                connection.execute_batch("PRAGMA user_version = 18; COMMIT;")
             })()
             .or_else(|error| {
                 let _ = connection.execute_batch("ROLLBACK;");
@@ -1454,6 +1472,20 @@ impl Store {
         date: Option<&str>,
         place: Option<&str>,
     ) -> rusqlite::Result<Event> {
+        self.link_spouses_with_type(person, spouse, date, place, "Marriage")
+    }
+
+    /// `partnership_type` is one of Marriage, Civil union, Religious union,
+    /// Informal, or Unknown; the event column's CHECK constraint rejects
+    /// anything else.
+    pub fn link_spouses_with_type(
+        &mut self,
+        person: &str,
+        spouse: &str,
+        date: Option<&str>,
+        place: Option<&str>,
+        partnership_type: &str,
+    ) -> rusqlite::Result<Event> {
         self.edit("Link spouse", |store| {
             let first = parse_id(person)?;
             let second = parse_id(spouse)?;
@@ -1473,7 +1505,15 @@ impl Store {
                     "These people are already linked as spouses".into(),
                 ));
             }
-            store.add_event("Marriage", person, Some(spouse), date, place, None)
+            store.add_event_with_partnership_type(
+                "Marriage",
+                person,
+                Some(spouse),
+                date,
+                place,
+                None,
+                Some(partnership_type),
+            )
         })
     }
 
@@ -1659,6 +1699,23 @@ impl Store {
         place: Option<&str>,
         source: Option<&str>,
     ) -> rusqlite::Result<Event> {
+        self.add_event_with_partnership_type(kind, person, partner, date, place, source, None)
+    }
+
+    /// `partnership_type` is only meaningful when `partner` is set (a
+    /// marriage-like event): Marriage, Civil union, Religious union,
+    /// Informal, or Unknown. Pass `None` for an ordinary life event.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_event_with_partnership_type(
+        &mut self,
+        kind: &str,
+        person: &str,
+        partner: Option<&str>,
+        date: Option<&str>,
+        place: Option<&str>,
+        source: Option<&str>,
+        partnership_type: Option<&str>,
+    ) -> rusqlite::Result<Event> {
         self.edit("Add event", |store| {
             let kind = kind.trim();
             if kind.is_empty() {
@@ -1674,16 +1731,18 @@ impl Store {
                 ));
             }
             let source_id = source.map(|s| parse_prefixed(s, 'S')).transpose()?;
+            let partnership_type = clean_optional(partnership_type);
             store.connection.execute(
-                "INSERT INTO event(kind, person_id, partner_id, date, place, source_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO event(kind, person_id, partner_id, date, place, source_id, partnership_type)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     kind,
                     person_id,
                     partner_id,
                     clean_optional(date),
                     clean_optional(place),
-                    source_id
+                    source_id,
+                    partnership_type,
                 ],
             )?;
             Ok(Event {
@@ -1694,7 +1753,25 @@ impl Store {
                 date: clean_optional(date).map(str::to_owned),
                 place: clean_optional(place).map(str::to_owned),
                 source: source_id.map(|id| format!("S{id}")),
+                partnership_type: partnership_type.map(str::to_owned),
             })
+        })
+    }
+
+    pub fn set_partnership_type(
+        &mut self,
+        event_id: &str,
+        partnership_type: &str,
+    ) -> rusqlite::Result<()> {
+        self.edit("Change partnership type", |store| {
+            let changed = store.connection.execute(
+                "UPDATE event SET partnership_type = ?1 WHERE id = ?2",
+                params![partnership_type, parse_prefixed(event_id, 'E')?],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
         })
     }
 
@@ -1751,7 +1828,7 @@ impl Store {
 
     pub fn load_events(&self) -> rusqlite::Result<Vec<Event>> {
         let mut stmt = self.connection.prepare(
-            "SELECT id, kind, person_id, partner_id, date, place, source_id FROM event ORDER BY id",
+            "SELECT id, kind, person_id, partner_id, date, place, source_id, partnership_type FROM event ORDER BY id",
         )?;
         stmt.query_map([], |row| {
             Ok(Event {
@@ -1762,6 +1839,7 @@ impl Store {
                 date: row.get(4)?,
                 place: row.get(5)?,
                 source: row.get::<_, Option<i64>>(6)?.map(|id| format!("S{id}")),
+                partnership_type: row.get(7)?,
             })
         })?
         .collect()
