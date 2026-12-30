@@ -31,9 +31,10 @@ passed 154 tests with 1 ignored.
 
 The main limitations are structural: facts and citations are still relatively
 simple, dates and places are mostly free text, GEDCOM support is a focused
-subset (it cannot carry media, research tasks, or several enriched source and
-relationship fields), and there are no merge workflow, printable reports, or
-installable release packages yet.
+subset (it still cannot carry media, research tasks, or enriched source
+metadata), and there are no import preview, merge workflow, duplicate
+detection, database repair tools, export privacy controls, printable
+reports, or installable release packages yet.
 
 ## Delivery principles
 
@@ -164,9 +165,17 @@ record what it proves, and mark the question resolved with a traceable history.
 
 **Goal:** move family data between systems without flattening its meaning.
 
-- [ ] Expand GEDCOM 5.5.1 support with a documented supported-tag matrix and
-      round-trip fixtures for facts, citations, notes, media, relationships,
-      and dates.
+- [x] Round-trip parent-child relationship type and marriage partnership
+      type through GEDCOM (FAMC/PEDI and MARR/TYPE).
+- [x] Round-trip facts and their citations through GEDCOM (a generic FACT
+      tag, since kinds are free text).
+- [x] Round-trip a person's free-text notes through GEDCOM (a level-1 NOTE
+      tag); this also closed a pre-existing silent-loss bug.
+- [ ] Round-trip enriched source metadata and a real REPO record for
+      `Repository`/`Collection`.
+- [ ] Round-trip media (OBJE) references.
+- [ ] Publish a documented supported-tag matrix and round-trip fixtures
+      covering all of the above.
 - [ ] Preserve unsupported or vendor-specific GEDCOM records for re-export
       where practical; clearly report anything that cannot be preserved.
 - [ ] Add an import preview with record counts, conflicts, and duplicate
@@ -314,11 +323,16 @@ pre-existing silent-loss gap, since export previously dropped them without
 any guard at all. This minimal writer has no CONC/CONT line-continuation
 support, so any multi-line free text it writes (a person's notes, a fact's
 note) is flattened to one line, words space-joined, rather than ever
-splitting into un-leveled lines that would corrupt the file. Remaining under
-this item: enriched source metadata (and a real REPO record for
-`Repository`/`Collection`) and media (OBJE) — both still stop export today —
-plus a documented supported-tag matrix and round-trip fixtures
-are still to come.
+splitting into un-leveled lines that would corrupt the file.
+
+Still remaining under Milestone 5's first item: enriched source metadata
+and a real REPO record for `Repository`/`Collection`, and media (OBJE) —
+both still stop export today, the same guard pattern used throughout — plus
+the documented supported-tag matrix and round-trip fixtures that are this
+item's exit artifact. None of Milestone 5's other five items (preserving
+vendor-specific records, an import preview, duplicate/merge workflow,
+database validation and repair, or export privacy controls) has been
+started yet.
 
 ## Scope boundary
 
