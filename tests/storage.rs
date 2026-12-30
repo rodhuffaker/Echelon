@@ -637,6 +637,122 @@ fn source_quality_round_trips_and_rejects_values_outside_the_fixed_set() {
 }
 
 #[test]
+fn repositories_and_collections_round_trip_and_link_to_a_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repositories.ech");
+    let mut store = Store::open(&path).unwrap();
+
+    let repo = store
+        .add_repository(
+            "Family History Library",
+            Some("35 N West Temple, Salt Lake City"),
+            Some("https://familysearch.org"),
+            Some("info@familysearch.org"),
+            Some("Open to the public"),
+        )
+        .unwrap();
+    assert_eq!(repo.name, "Family History Library");
+
+    let collection = store
+        .add_collection(Some(&repo.id), "1900 US Census", Some("Microfilm roll 42"))
+        .unwrap();
+    assert_eq!(collection.repository.as_deref(), Some(repo.id.as_str()));
+
+    let source = store
+        .add_source("1900 Census, Smith household", None)
+        .unwrap();
+    store
+        .set_source_repository(&source.id, Some(&repo.id))
+        .unwrap();
+    store
+        .set_source_collection(&source.id, Some(&collection.id))
+        .unwrap();
+
+    let reloaded = store
+        .load_sources()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == source.id)
+        .unwrap();
+    assert_eq!(reloaded.repository_id.as_deref(), Some(repo.id.as_str()));
+    assert_eq!(
+        reloaded.collection_id.as_deref(),
+        Some(collection.id.as_str())
+    );
+
+    // Undoing the collection link reverts only that link, not the repository link.
+    store.undo().unwrap();
+    let reloaded = store
+        .load_sources()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == source.id)
+        .unwrap();
+    assert_eq!(reloaded.repository_id.as_deref(), Some(repo.id.as_str()));
+    assert_eq!(reloaded.collection_id, None);
+
+    store
+        .update_repository(&repo.id, "FamilySearch Library", None, None, None, None)
+        .unwrap();
+    assert_eq!(
+        store.load_repositories().unwrap()[0].name,
+        "FamilySearch Library"
+    );
+
+    drop(store);
+    let store = Store::open_existing(&path).unwrap();
+    assert_eq!(store.load_repositories().unwrap().len(), 1);
+    assert_eq!(store.load_collections().unwrap().len(), 1);
+}
+
+#[test]
+fn deleting_a_repository_or_collection_detaches_but_keeps_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("detach.ech")).unwrap();
+    let repo = store
+        .add_repository("County Archive", None, None, None, None)
+        .unwrap();
+    let collection = store
+        .add_collection(Some(&repo.id), "Birth records", None)
+        .unwrap();
+    let source = store.add_source("Birth certificate", None).unwrap();
+    store
+        .set_source_repository(&source.id, Some(&repo.id))
+        .unwrap();
+    store
+        .set_source_collection(&source.id, Some(&collection.id))
+        .unwrap();
+
+    store.delete_repository(&repo.id).unwrap();
+    assert!(store.load_repositories().unwrap().is_empty());
+    // The collection survives, just no longer tied to a repository.
+    let collections = store.load_collections().unwrap();
+    assert_eq!(collections.len(), 1);
+    assert_eq!(collections[0].repository, None);
+    let reloaded = store.load_sources().unwrap().into_iter().next().unwrap();
+    assert_eq!(reloaded.repository_id, None);
+    assert_eq!(
+        reloaded.collection_id.as_deref(),
+        Some(collection.id.as_str())
+    );
+
+    store.delete_collection(&collection.id).unwrap();
+    assert!(store.load_collections().unwrap().is_empty());
+    let reloaded = store.load_sources().unwrap().into_iter().next().unwrap();
+    assert_eq!(reloaded.collection_id, None);
+    // The source itself was never touched.
+    assert_eq!(reloaded.title, "Birth certificate");
+}
+
+#[test]
+fn repository_and_collection_names_cannot_be_blank() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("blank.ech")).unwrap();
+    assert!(store.add_repository("   ", None, None, None, None).is_err());
+    assert!(store.add_collection(None, "  ", None).is_err());
+}
+
+#[test]
 fn deleting_source_keeps_events_but_clears_citation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("src.ech");
@@ -896,7 +1012,7 @@ fn stale_schema_version_with_new_columns_upgrades_without_losing_profile_data() 
     let version: i64 = raw
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 18);
+    assert_eq!(version, 19);
     store.undo().unwrap();
     assert!(store.load_research_items(&person.id).unwrap().is_empty());
 }
@@ -957,7 +1073,7 @@ fn schema_v3_v7_and_v8_databases_upgrade_and_remain_reopenable() {
         let actual: i64 = raw
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(actual, 18);
+        assert_eq!(actual, 19);
     }
 }
 

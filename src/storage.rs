@@ -1,5 +1,6 @@
 use crate::{
-    Event, Fact, FactCitation, Person, Relationship, ResearchItem, Source, StructuredPlace,
+    Collection, Event, Fact, FactCitation, Person, Relationship, Repository, ResearchItem, Source,
+    StructuredPlace,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
@@ -55,7 +56,7 @@ impl Store {
         check.prepare("SELECT id, name, birth_place FROM person LIMIT 0")?;
         check.prepare("SELECT parent_id, child_id FROM parent_child LIMIT 0")?;
         let version: i64 = check.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 18 {
+        if version > 19 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
@@ -71,13 +72,13 @@ impl Store {
         }
         let connection = Connection::open(path)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 18 {
+        if version > 19 {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "Unsupported database version: {version}"
             )));
         }
         // Preserve the original file before any schema upgrade.
-        if version < 18 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
+        if version < 19 && path.metadata().is_ok_and(|meta| meta.len() > 0) {
             crate::safety::create_backup(&connection, path)?;
         }
         connection.execute_batch(
@@ -428,6 +429,44 @@ impl Store {
                             ('Marriage','Civil union','Religious union','Informal','Unknown'));",
                 )?;
                 connection.execute_batch("PRAGMA user_version = 18; COMMIT;")
+            })()
+            .or_else(|error| {
+                let _ = connection.execute_batch("ROLLBACK;");
+                Err(error)
+            })?;
+        }
+        if version < 19 {
+            (|| -> rusqlite::Result<()> {
+                connection.execute_batch("BEGIN IMMEDIATE;")?;
+                connection.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS repository (
+                        id INTEGER PRIMARY KEY,
+                        name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+                        address TEXT,
+                        url TEXT,
+                        contact TEXT,
+                        notes TEXT
+                     );
+                     CREATE TABLE IF NOT EXISTS collection (
+                        id INTEGER PRIMARY KEY,
+                        repository_id INTEGER REFERENCES repository(id),
+                        name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+                        description TEXT
+                     );",
+                )?;
+                ensure_column(
+                    &connection,
+                    "source",
+                    "repository_id",
+                    "ALTER TABLE source ADD COLUMN repository_id INTEGER REFERENCES repository(id);",
+                )?;
+                ensure_column(
+                    &connection,
+                    "source",
+                    "collection_id",
+                    "ALTER TABLE source ADD COLUMN collection_id INTEGER REFERENCES collection(id);",
+                )?;
+                connection.execute_batch("PRAGMA user_version = 19; COMMIT;")
             })()
             .or_else(|error| {
                 let _ = connection.execute_batch("ROLLBACK;");
@@ -1594,6 +1633,8 @@ impl Store {
                 transcription: clean_optional(transcription).map(str::to_owned),
                 research_notes: clean_optional(research_notes).map(str::to_owned),
                 quality: quality.map(str::to_owned),
+                repository_id: None,
+                collection_id: None,
             })
         })
     }
@@ -1655,6 +1696,11 @@ impl Store {
             if updated != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
+            let (repository_id, collection_id): (Option<i64>, Option<i64>) = store.connection.query_row(
+                "SELECT repository_id, collection_id FROM source WHERE id=?1",
+                params![db_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             Ok(Source {
                 id: id.to_owned(),
                 title: title.to_owned(),
@@ -1667,6 +1713,8 @@ impl Store {
                 transcription: clean_optional(transcription).map(str::to_owned),
                 research_notes: clean_optional(research_notes).map(str::to_owned),
                 quality: quality.map(str::to_owned),
+                repository_id: repository_id.map(|id| format!("R{id}")),
+                collection_id: collection_id.map(|id| format!("C{id}")),
             })
         })
     }
@@ -1690,9 +1738,9 @@ impl Store {
     }
 
     pub fn load_sources(&self) -> rusqlite::Result<Vec<Source>> {
-        let mut stmt = self
-            .connection
-            .prepare("SELECT id, title, detail, source_type, creator, publication, repository, source_date, transcription, research_notes, quality FROM source ORDER BY id")?;
+        let mut stmt = self.connection.prepare(
+            "SELECT id, title, detail, source_type, creator, publication, repository, source_date, transcription, research_notes, quality, repository_id, collection_id FROM source ORDER BY id",
+        )?;
         stmt.query_map([], |row| {
             Ok(Source {
                 id: format!("S{}", row.get::<_, i64>(0)?),
@@ -1706,6 +1754,254 @@ impl Store {
                 transcription: row.get(8)?,
                 research_notes: row.get(9)?,
                 quality: row.get(10)?,
+                repository_id: row.get::<_, Option<i64>>(11)?.map(|id| format!("R{id}")),
+                collection_id: row.get::<_, Option<i64>>(12)?.map(|id| format!("C{id}")),
+            })
+        })?
+        .collect()
+    }
+
+    pub fn set_source_repository(
+        &mut self,
+        id: &str,
+        repository_id: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        self.edit("Change source repository", |store| {
+            let repository_id = repository_id
+                .map(|id| parse_prefixed(id, 'R'))
+                .transpose()?;
+            let changed = store.connection.execute(
+                "UPDATE source SET repository_id = ?1 WHERE id = ?2",
+                params![repository_id, parse_prefixed(id, 'S')?],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_source_collection(
+        &mut self,
+        id: &str,
+        collection_id: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        self.edit("Change source collection", |store| {
+            let collection_id = collection_id
+                .map(|id| parse_prefixed(id, 'C'))
+                .transpose()?;
+            let changed = store.connection.execute(
+                "UPDATE source SET collection_id = ?1 WHERE id = ?2",
+                params![collection_id, parse_prefixed(id, 'S')?],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn add_repository(
+        &mut self,
+        name: &str,
+        address: Option<&str>,
+        url: Option<&str>,
+        contact: Option<&str>,
+        notes: Option<&str>,
+    ) -> rusqlite::Result<Repository> {
+        self.edit("Add repository", |store| {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "Repository name cannot be empty".into(),
+                ));
+            }
+            store.connection.execute(
+                "INSERT INTO repository(name, address, url, contact, notes) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    name,
+                    clean_optional(address),
+                    clean_optional(url),
+                    clean_optional(contact),
+                    clean_optional(notes)
+                ],
+            )?;
+            Ok(Repository {
+                id: format!("R{}", store.connection.last_insert_rowid()),
+                name: name.to_owned(),
+                address: clean_optional(address).map(str::to_owned),
+                url: clean_optional(url).map(str::to_owned),
+                contact: clean_optional(contact).map(str::to_owned),
+                notes: clean_optional(notes).map(str::to_owned),
+            })
+        })
+    }
+
+    pub fn update_repository(
+        &mut self,
+        id: &str,
+        name: &str,
+        address: Option<&str>,
+        url: Option<&str>,
+        contact: Option<&str>,
+        notes: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        self.edit("Edit repository", |store| {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "Repository name cannot be empty".into(),
+                ));
+            }
+            let changed = store.connection.execute(
+                "UPDATE repository SET name=?1, address=?2, url=?3, contact=?4, notes=?5 WHERE id=?6",
+                params![
+                    name,
+                    clean_optional(address),
+                    clean_optional(url),
+                    clean_optional(contact),
+                    clean_optional(notes),
+                    parse_prefixed(id, 'R')?
+                ],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    /// Deleting a repository detaches (never deletes) any collections and
+    /// sources that referenced it.
+    pub fn delete_repository(&mut self, id: &str) -> rusqlite::Result<()> {
+        self.edit("Delete repository", |store| {
+            let db_id = parse_prefixed(id, 'R')?;
+            let tx = store.connection.savepoint()?;
+            tx.execute(
+                "UPDATE collection SET repository_id = NULL WHERE repository_id = ?1",
+                params![db_id],
+            )?;
+            tx.execute(
+                "UPDATE source SET repository_id = NULL WHERE repository_id = ?1",
+                params![db_id],
+            )?;
+            let removed = tx.execute("DELETE FROM repository WHERE id = ?1", params![db_id])?;
+            if removed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn load_repositories(&self) -> rusqlite::Result<Vec<Repository>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT id, name, address, url, contact, notes FROM repository ORDER BY name",
+        )?;
+        stmt.query_map([], |row| {
+            Ok(Repository {
+                id: format!("R{}", row.get::<_, i64>(0)?),
+                name: row.get(1)?,
+                address: row.get(2)?,
+                url: row.get(3)?,
+                contact: row.get(4)?,
+                notes: row.get(5)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn add_collection(
+        &mut self,
+        repository_id: Option<&str>,
+        name: &str,
+        description: Option<&str>,
+    ) -> rusqlite::Result<Collection> {
+        self.edit("Add collection", |store| {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "Collection name cannot be empty".into(),
+                ));
+            }
+            let repository_db_id = repository_id
+                .map(|id| parse_prefixed(id, 'R'))
+                .transpose()?;
+            store.connection.execute(
+                "INSERT INTO collection(repository_id, name, description) VALUES (?1, ?2, ?3)",
+                params![repository_db_id, name, clean_optional(description)],
+            )?;
+            Ok(Collection {
+                id: format!("C{}", store.connection.last_insert_rowid()),
+                repository: repository_id.map(str::to_owned),
+                name: name.to_owned(),
+                description: clean_optional(description).map(str::to_owned),
+            })
+        })
+    }
+
+    pub fn update_collection(
+        &mut self,
+        id: &str,
+        repository_id: Option<&str>,
+        name: &str,
+        description: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        self.edit("Edit collection", |store| {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "Collection name cannot be empty".into(),
+                ));
+            }
+            let repository_db_id = repository_id
+                .map(|id| parse_prefixed(id, 'R'))
+                .transpose()?;
+            let changed = store.connection.execute(
+                "UPDATE collection SET repository_id=?1, name=?2, description=?3 WHERE id=?4",
+                params![
+                    repository_db_id,
+                    name,
+                    clean_optional(description),
+                    parse_prefixed(id, 'C')?
+                ],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    /// Deleting a collection detaches (never deletes) any sources that
+    /// referenced it.
+    pub fn delete_collection(&mut self, id: &str) -> rusqlite::Result<()> {
+        self.edit("Delete collection", |store| {
+            let db_id = parse_prefixed(id, 'C')?;
+            let tx = store.connection.savepoint()?;
+            tx.execute(
+                "UPDATE source SET collection_id = NULL WHERE collection_id = ?1",
+                params![db_id],
+            )?;
+            let removed = tx.execute("DELETE FROM collection WHERE id = ?1", params![db_id])?;
+            if removed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn load_collections(&self) -> rusqlite::Result<Vec<Collection>> {
+        let mut stmt = self
+            .connection
+            .prepare("SELECT id, repository_id, name, description FROM collection ORDER BY name")?;
+        stmt.query_map([], |row| {
+            Ok(Collection {
+                id: format!("C{}", row.get::<_, i64>(0)?),
+                repository: row.get::<_, Option<i64>>(1)?.map(|id| format!("R{id}")),
+                name: row.get(2)?,
+                description: row.get(3)?,
             })
         })?
         .collect()

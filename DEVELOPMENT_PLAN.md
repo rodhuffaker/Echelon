@@ -20,9 +20,10 @@ events, sources, one source citation per event, searchable facts with
 multiple citations, per-person notes and research checklists, search,
 ancestor/descendant tree view, a sibling display that distinguishes full,
 half, and step relationships, a relationship-review screen for cycles,
-impossible dates, duplicate marriages, and contradictory links, GEDCOM
+impossible dates, duplicate marriages, and contradictory links, reusable
+repository and collection records a source can link to, GEDCOM
 import/export, undo/redo, backups, themes, and SVG tree export. The latest
-test run passed 132 tests with 1 ignored.
+test run passed 137 tests with 1 ignored.
 
 The main limitations are structural: facts and citations are still relatively
 simple, dates and places are mostly free text, GEDCOM support is a focused
@@ -138,7 +139,7 @@ users can correct links without deleting either person or losing citations.
 
 **Goal:** connect research tasks, sources, and files to the claims they support.
 
-- [ ] Add repositories and collections, then connect sources to where a user
+- [x] Add repositories and collections, then connect sources to where a user
       found or accessed them.
 - [ ] Add reusable research tasks with person, family, place, and source links,
       status, priority, due date, and completion notes.
@@ -231,8 +232,21 @@ impossible dates (death before birth, a child older than a parent, a
 marriage outside either spouse's lifetime), duplicate same-date marriage
 records, and contradictory links (a pair recorded as both spouses and
 parent/child, or a child with more than two biological parents); it only
-reports what it finds; it never rewrites a record. Milestone 4 (research and
-media workflow) is next.
+reports what it finds; it never rewrites a record.
+
+Milestone 4 has started: `Repository` (name, address, URL, contact, notes)
+and `Collection` (an optional repository link, name, description) are
+first-class, reusable records, managed from a "Repositories & collections"
+section on the Sources tab, independent of the free-text `repository` field
+a source already had (schema v19; that field is kept as-is, never replaced).
+A source can link to one repository and one collection via pickers next to
+its existing metadata fields; deleting a repository or collection detaches
+it from anything that referenced it (the source, or the collection's
+repository) without deleting that record. GEDCOM export stops whenever a
+source has either link, the same guard pattern used for its other enriched
+metadata, until a REPO-record round-trip is built under Milestone 5.
+Remaining Milestone 4 items: reusable research tasks, media attachments with
+thumbnails and a viewer, transcription/document notes, and a research queue.
 
 ## Scope boundary
 

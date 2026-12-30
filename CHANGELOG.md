@@ -10,6 +10,16 @@
   `fact_place` table creation is likewise idempotent.
 
 ### Added
+- Reusable Repository (name, address, URL, contact, notes) and Collection
+  (an optional repository link, name, description) records, managed from a
+  "Repositories & collections" section on the Sources tab. A source can link
+  to one of each via pickers alongside its other metadata, independent of
+  the free-text repository field it already had. Deleting a repository or
+  collection detaches it from anything that referenced it without deleting
+  that record. Schema v19 adds the tables and the source columns. GEDCOM
+  export stops whenever a source carries either link, the same guard pattern
+  used for its other enriched metadata, until a round-trip is built under
+  Milestone 5.
 - A Relationship review view scans the whole tree for parent/child cycles,
   impossible dates (death before birth, a child older than a parent, a
   marriage outside either spouse's lifetime), duplicate same-date marriage

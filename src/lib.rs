@@ -39,6 +39,33 @@ pub struct Source {
     /// Original, Derivative, Authored, or Uncertain; separate from the
     /// free-text `source_type` and never required.
     pub quality: Option<String>,
+    /// Links to a reusable `Repository` record, kept alongside (never
+    /// replacing) the free-text `repository` field above.
+    pub repository_id: Option<String>,
+    /// Links to a reusable `Collection` record.
+    pub collection_id: Option<String>,
+}
+
+/// An institution, archive, or website that holds research material, kept
+/// once and reused across many sources instead of retyped as free text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repository {
+    pub id: String,
+    pub name: String,
+    pub address: Option<String>,
+    pub url: Option<String>,
+    pub contact: Option<String>,
+    pub notes: Option<String>,
+}
+
+/// A named grouping of records — a specific microfilm, record set, or
+/// archival collection — optionally held by a `Repository`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Collection {
+    pub id: String,
+    pub repository: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
 }
 
 /// A dated/placed life event attached to one person, optionally to a second

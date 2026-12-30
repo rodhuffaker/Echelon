@@ -31,7 +31,21 @@ struct EchelonApp {
     source_transcription: String,
     source_research_notes: String,
     source_quality: String,
+    source_repository_id: Option<String>,
+    source_collection_id: Option<String>,
     source_query: String,
+    editing_repository: Option<String>,
+    pending_delete_repository: Option<String>,
+    repository_name: String,
+    repository_address: String,
+    repository_url: String,
+    repository_contact: String,
+    repository_notes: String,
+    editing_collection: Option<String>,
+    pending_delete_collection: Option<String>,
+    collection_name: String,
+    collection_description: String,
+    collection_repository_id: Option<String>,
     spouse_form_for: Option<String>,
     spouse_suggestions: Vec<(String, usize)>,
     selected_spouse: Option<String>,
@@ -218,7 +232,21 @@ impl EchelonApp {
             source_transcription: String::new(),
             source_research_notes: String::new(),
             source_quality: String::new(),
+            source_repository_id: None,
+            source_collection_id: None,
             source_query: String::new(),
+            editing_repository: None,
+            pending_delete_repository: None,
+            repository_name: String::new(),
+            repository_address: String::new(),
+            repository_url: String::new(),
+            repository_contact: String::new(),
+            repository_notes: String::new(),
+            editing_collection: None,
+            pending_delete_collection: None,
+            collection_name: String::new(),
+            collection_description: String::new(),
+            collection_repository_id: None,
             spouse_form_for: None,
             spouse_suggestions: Vec::new(),
             selected_spouse: None,
@@ -1064,6 +1092,8 @@ impl EchelonApp {
                     || source.transcription.is_some()
                     || source.research_notes.is_some()
                     || source.quality.is_some()
+                    || source.repository_id.is_some()
+                    || source.collection_id.is_some()
             })
             .count();
         if enriched_source_count > 0 {
@@ -2596,6 +2626,16 @@ impl EchelonApp {
             .as_ref()
             .map(|store| store.load_sources().unwrap_or_default())
             .unwrap_or_default();
+        let repositories = self
+            .store
+            .as_ref()
+            .map(|store| store.load_repositories().unwrap_or_default())
+            .unwrap_or_default();
+        let collections = self
+            .store
+            .as_ref()
+            .map(|store| store.load_collections().unwrap_or_default())
+            .unwrap_or_default();
         let mut add_source = false;
         let mut save_source = None;
         let mut delete_source = None;
@@ -2649,6 +2689,8 @@ impl EchelonApp {
                                 self.source_research_notes =
                                     source.research_notes.clone().unwrap_or_default();
                                 self.source_quality = source.quality.clone().unwrap_or_default();
+                                self.source_repository_id = source.repository_id.clone();
+                                self.source_collection_id = source.collection_id.clone();
                             }
                             if ui.small_button("Remove").clicked() {
                                 self.pending_delete_source = Some(source.id.clone());
@@ -2670,6 +2712,10 @@ impl EchelonApp {
                                 &mut self.source_transcription,
                                 &mut self.source_research_notes,
                                 &mut self.source_quality,
+                                &repositories,
+                                &mut self.source_repository_id,
+                                &collections,
+                                &mut self.source_collection_id,
                             );
                             ui.horizontal(|ui| {
                                 if ui.button("Save source").clicked() {
@@ -2682,12 +2728,24 @@ impl EchelonApp {
                         } else if let Some(detail) = &source.detail {
                             ui.small(detail);
                         }
+                        let repository_name = source
+                            .repository_id
+                            .as_deref()
+                            .and_then(|id| repositories.iter().find(|r| r.id == id))
+                            .map(|r| r.name.as_str());
+                        let collection_name = source
+                            .collection_id
+                            .as_deref()
+                            .and_then(|id| collections.iter().find(|c| c.id == id))
+                            .map(|c| c.name.as_str());
                         let metadata = [
                             source.source_type.as_deref(),
                             source.quality.as_deref(),
                             source.creator.as_deref(),
                             source.publication.as_deref(),
                             source.repository.as_deref(),
+                            repository_name,
+                            collection_name,
                             source.source_date.as_deref(),
                         ]
                         .into_iter()
@@ -2741,6 +2799,10 @@ impl EchelonApp {
                     &mut self.source_transcription,
                     &mut self.source_research_notes,
                     &mut self.source_quality,
+                    &repositories,
+                    &mut self.source_repository_id,
+                    &collections,
+                    &mut self.source_collection_id,
                 );
                 if ui
                     .add_enabled(self.store.is_some(), egui::Button::new("Add source"))
@@ -2764,7 +2826,15 @@ impl EchelonApp {
                     Some(&self.source_research_notes),
                     Some(&self.source_quality),
                 ) {
-                    Ok(_) => {
+                    Ok(source) => {
+                        let linked = store
+                            .set_source_repository(&source.id, self.source_repository_id.as_deref())
+                            .and_then(|()| {
+                                store.set_source_collection(
+                                    &source.id,
+                                    self.source_collection_id.as_deref(),
+                                )
+                            });
                         self.source_title.clear();
                         self.source_detail.clear();
                         self.source_type.clear();
@@ -2775,7 +2845,16 @@ impl EchelonApp {
                         self.source_transcription.clear();
                         self.source_research_notes.clear();
                         self.source_quality.clear();
-                        self.notice = "Source added.".into();
+                        self.source_repository_id = None;
+                        self.source_collection_id = None;
+                        self.notice = match linked {
+                            Ok(()) => "Source added.".into(),
+                            Err(error) => {
+                                format!(
+                                    "Source added, but repository/collection link failed: {error}"
+                                )
+                            }
+                        };
                     }
                     Err(error) => self.notice = format!("Could not add source: {error}"),
                 }
@@ -2795,8 +2874,23 @@ impl EchelonApp {
                     Some(&self.source_quality),
                 ) {
                     Ok(_) => {
+                        let linked = store
+                            .set_source_repository(&id, self.source_repository_id.as_deref())
+                            .and_then(|()| {
+                                store.set_source_collection(
+                                    &id,
+                                    self.source_collection_id.as_deref(),
+                                )
+                            });
                         self.editing_source = None;
-                        self.notice = "Source updated.".into();
+                        self.notice = match linked {
+                            Ok(()) => "Source updated.".into(),
+                            Err(error) => {
+                                format!(
+                                    "Source updated, but repository/collection link failed: {error}"
+                                )
+                            }
+                        };
                     }
                     Err(error) => self.notice = format!("Could not update source: {error}"),
                 }
@@ -2811,6 +2905,314 @@ impl EchelonApp {
                         self.notice = "Source removed; event citations were cleared.".into();
                     }
                     Err(error) => self.notice = format!("Could not remove source: {error}"),
+                }
+            }
+        }
+        self.draw_repositories_and_collections(ui, pal, &repositories, &collections);
+    }
+
+    fn draw_repositories_and_collections(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: Palette,
+        repositories: &[echelon::Repository],
+        collections: &[echelon::Collection],
+    ) {
+        ui.add_space(14.0);
+        let mut add_repository = false;
+        let mut save_repository = None;
+        let mut delete_repository = None;
+        let mut add_collection = false;
+        let mut save_collection = None;
+        let mut delete_collection = None;
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Repositories & collections");
+            ui.label(
+                egui::RichText::new(
+                    "Institutions, archives, and named record groups, kept once and linked \
+                     from any source above.",
+                )
+                .color(pal.muted),
+            );
+            ui.add_space(8.0);
+            ui.collapsing("Repositories", |ui| {
+                if repositories.is_empty() {
+                    ui.small("No repositories recorded yet.");
+                }
+                for repository in repositories {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&repository.name).strong());
+                        if ui.small_button("Edit").clicked() {
+                            self.editing_repository = Some(repository.id.clone());
+                            self.repository_name = repository.name.clone();
+                            self.repository_address =
+                                repository.address.clone().unwrap_or_default();
+                            self.repository_url = repository.url.clone().unwrap_or_default();
+                            self.repository_contact =
+                                repository.contact.clone().unwrap_or_default();
+                            self.repository_notes = repository.notes.clone().unwrap_or_default();
+                        }
+                        if ui.small_button("Remove").clicked() {
+                            self.pending_delete_repository = Some(repository.id.clone());
+                        }
+                    });
+                    if self.editing_repository.as_deref() == Some(repository.id.as_str()) {
+                        repository_fields(
+                            ui,
+                            &mut self.repository_name,
+                            &mut self.repository_address,
+                            &mut self.repository_url,
+                            &mut self.repository_contact,
+                            &mut self.repository_notes,
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Save repository").clicked() {
+                                save_repository = Some(repository.id.clone());
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                self.editing_repository = None;
+                            }
+                        });
+                    } else {
+                        let metadata = [
+                            repository.address.as_deref(),
+                            repository.url.as_deref(),
+                            repository.contact.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .filter(|value| !value.trim().is_empty())
+                        .collect::<Vec<_>>();
+                        if !metadata.is_empty() {
+                            ui.small(metadata.join(" · "));
+                        }
+                    }
+                    if self.pending_delete_repository.as_deref() == Some(repository.id.as_str()) {
+                        ui.label(
+                            "Remove this repository? Collections and sources keep their data \
+                             but lose this link.",
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Confirm remove repository").clicked() {
+                                delete_repository = Some(repository.id.clone());
+                            }
+                            if ui.small_button("Keep repository").clicked() {
+                                self.pending_delete_repository = None;
+                            }
+                        });
+                    }
+                }
+                if self.editing_repository.is_none() {
+                    ui.separator();
+                    ui.label(egui::RichText::new("Add repository").strong());
+                    repository_fields(
+                        ui,
+                        &mut self.repository_name,
+                        &mut self.repository_address,
+                        &mut self.repository_url,
+                        &mut self.repository_contact,
+                        &mut self.repository_notes,
+                    );
+                    if ui
+                        .add_enabled(
+                            self.store.is_some() && !self.repository_name.trim().is_empty(),
+                            egui::Button::new("Add repository"),
+                        )
+                        .clicked()
+                    {
+                        add_repository = true;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.collapsing("Collections", |ui| {
+                if collections.is_empty() {
+                    ui.small("No collections recorded yet.");
+                }
+                for collection in collections {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&collection.name).strong());
+                        if ui.small_button("Edit").clicked() {
+                            self.editing_collection = Some(collection.id.clone());
+                            self.collection_name = collection.name.clone();
+                            self.collection_description =
+                                collection.description.clone().unwrap_or_default();
+                            self.collection_repository_id = collection.repository.clone();
+                        }
+                        if ui.small_button("Remove").clicked() {
+                            self.pending_delete_collection = Some(collection.id.clone());
+                        }
+                    });
+                    if self.editing_collection.as_deref() == Some(collection.id.as_str()) {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.collection_name)
+                                .hint_text("Name")
+                                .desired_width(ui.available_width()),
+                        );
+                        repository_picker(
+                            ui,
+                            ("collection_repository_picker", &collection.id),
+                            repositories,
+                            &mut self.collection_repository_id,
+                        );
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.collection_description)
+                                .hint_text("Description (optional)")
+                                .desired_rows(2)
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Save collection").clicked() {
+                                save_collection = Some(collection.id.clone());
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                self.editing_collection = None;
+                            }
+                        });
+                    } else {
+                        let repository_name = collection
+                            .repository
+                            .as_deref()
+                            .and_then(|id| repositories.iter().find(|r| r.id == id))
+                            .map(|r| r.name.as_str());
+                        if let Some(name) = repository_name {
+                            ui.small(name);
+                        }
+                        if let Some(description) = &collection.description {
+                            if !description.trim().is_empty() {
+                                ui.small(description);
+                            }
+                        }
+                    }
+                    if self.pending_delete_collection.as_deref() == Some(collection.id.as_str()) {
+                        ui.label(
+                            "Remove this collection? Sources keep their data but lose this link.",
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Confirm remove collection").clicked() {
+                                delete_collection = Some(collection.id.clone());
+                            }
+                            if ui.small_button("Keep collection").clicked() {
+                                self.pending_delete_collection = None;
+                            }
+                        });
+                    }
+                }
+                if self.editing_collection.is_none() {
+                    ui.separator();
+                    ui.label(egui::RichText::new("Add collection").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.collection_name)
+                            .hint_text("Name")
+                            .desired_width(ui.available_width()),
+                    );
+                    repository_picker(
+                        ui,
+                        "new_collection_repository_picker",
+                        repositories,
+                        &mut self.collection_repository_id,
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.collection_description)
+                            .hint_text("Description (optional)")
+                            .desired_rows(2)
+                            .desired_width(ui.available_width()),
+                    );
+                    if ui
+                        .add_enabled(
+                            self.store.is_some() && !self.collection_name.trim().is_empty(),
+                            egui::Button::new("Add collection"),
+                        )
+                        .clicked()
+                    {
+                        add_collection = true;
+                    }
+                }
+            });
+        });
+        if let Some(store) = self.store.as_mut() {
+            if add_repository {
+                match store.add_repository(
+                    &self.repository_name,
+                    Some(&self.repository_address),
+                    Some(&self.repository_url),
+                    Some(&self.repository_contact),
+                    Some(&self.repository_notes),
+                ) {
+                    Ok(_) => {
+                        self.repository_name.clear();
+                        self.repository_address.clear();
+                        self.repository_url.clear();
+                        self.repository_contact.clear();
+                        self.repository_notes.clear();
+                        self.notice = "Repository added.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not add repository: {error}"),
+                }
+            }
+            if let Some(id) = save_repository {
+                match store.update_repository(
+                    &id,
+                    &self.repository_name,
+                    Some(&self.repository_address),
+                    Some(&self.repository_url),
+                    Some(&self.repository_contact),
+                    Some(&self.repository_notes),
+                ) {
+                    Ok(()) => {
+                        self.editing_repository = None;
+                        self.notice = "Repository updated.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not update repository: {error}"),
+                }
+            }
+            if let Some(id) = delete_repository {
+                match store.delete_repository(&id) {
+                    Ok(()) => {
+                        self.pending_delete_repository = None;
+                        self.notice =
+                            "Repository removed; collections and sources keep their data.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not remove repository: {error}"),
+                }
+            }
+            if add_collection {
+                match store.add_collection(
+                    self.collection_repository_id.as_deref(),
+                    &self.collection_name,
+                    Some(&self.collection_description),
+                ) {
+                    Ok(_) => {
+                        self.collection_name.clear();
+                        self.collection_description.clear();
+                        self.collection_repository_id = None;
+                        self.notice = "Collection added.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not add collection: {error}"),
+                }
+            }
+            if let Some(id) = save_collection {
+                match store.update_collection(
+                    &id,
+                    self.collection_repository_id.as_deref(),
+                    &self.collection_name,
+                    Some(&self.collection_description),
+                ) {
+                    Ok(()) => {
+                        self.editing_collection = None;
+                        self.notice = "Collection updated.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not update collection: {error}"),
+                }
+            }
+            if let Some(id) = delete_collection {
+                match store.delete_collection(&id) {
+                    Ok(()) => {
+                        self.pending_delete_collection = None;
+                        self.notice = "Collection removed; sources keep their data.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not remove collection: {error}"),
                 }
             }
         }
@@ -4898,6 +5300,102 @@ fn parse_optional_coordinate(value: &str, label: &str) -> Result<Option<f64>, St
     Ok(Some(coordinate))
 }
 
+fn repository_fields(
+    ui: &mut egui::Ui,
+    name: &mut String,
+    address: &mut String,
+    url: &mut String,
+    contact: &mut String,
+    notes: &mut String,
+) {
+    ui.add(
+        egui::TextEdit::singleline(name)
+            .hint_text("Name")
+            .desired_width(ui.available_width()),
+    );
+    ui.add(
+        egui::TextEdit::singleline(address)
+            .hint_text("Address (optional)")
+            .desired_width(ui.available_width()),
+    );
+    ui.add(
+        egui::TextEdit::singleline(url)
+            .hint_text("URL (optional)")
+            .desired_width(ui.available_width()),
+    );
+    ui.add(
+        egui::TextEdit::singleline(contact)
+            .hint_text("Contact (optional)")
+            .desired_width(ui.available_width()),
+    );
+    ui.add(
+        egui::TextEdit::multiline(notes)
+            .hint_text("Notes (optional)")
+            .desired_rows(2)
+            .desired_width(ui.available_width()),
+    );
+}
+
+fn repository_picker(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    repositories: &[echelon::Repository],
+    selected: &mut Option<String>,
+) {
+    let selected_name = selected
+        .as_deref()
+        .and_then(|id| repositories.iter().find(|r| r.id == id))
+        .map(|r| r.name.as_str())
+        .unwrap_or("None");
+    ui.horizontal(|ui| {
+        ui.label("Repository record");
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(selected_name)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(selected, None, "None");
+                for repository in repositories {
+                    ui.selectable_value(selected, Some(repository.id.clone()), &repository.name);
+                }
+            });
+    });
+}
+
+fn collection_picker(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    collections: &[echelon::Collection],
+    repositories: &[echelon::Repository],
+    selected: &mut Option<String>,
+) {
+    let label_of = |collection: &echelon::Collection| -> String {
+        match collection
+            .repository
+            .as_deref()
+            .and_then(|id| repositories.iter().find(|r| r.id == id))
+        {
+            Some(repository) => format!("{} ({})", collection.name, repository.name),
+            None => collection.name.clone(),
+        }
+    };
+    let selected_label = selected
+        .as_deref()
+        .and_then(|id| collections.iter().find(|c| c.id == id))
+        .map(label_of)
+        .unwrap_or_else(|| "None".to_owned());
+    ui.horizontal(|ui| {
+        ui.label("Collection");
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(selected, None, "None");
+                for collection in collections {
+                    let label = label_of(collection);
+                    ui.selectable_value(selected, Some(collection.id.clone()), label);
+                }
+            });
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn source_metadata_fields(
     ui: &mut egui::Ui,
@@ -4910,6 +5408,10 @@ fn source_metadata_fields(
     transcription: &mut String,
     research_notes: &mut String,
     quality: &mut String,
+    repositories: &[echelon::Repository],
+    repository_id: &mut Option<String>,
+    collections: &[echelon::Collection],
+    collection_id: &mut Option<String>,
 ) {
     source_quality_picker(ui, "source_quality_picker", quality);
     ui.add(
@@ -4929,8 +5431,16 @@ fn source_metadata_fields(
     );
     ui.add(
         egui::TextEdit::singleline(repository)
-            .hint_text("Repository or archive")
+            .hint_text("Repository or archive (free text)")
             .desired_width(ui.available_width()),
+    );
+    repository_picker(ui, "source_repository_picker", repositories, repository_id);
+    collection_picker(
+        ui,
+        "source_collection_picker",
+        collections,
+        repositories,
+        collection_id,
     );
     ui.horizontal(|ui| {
         ui.add(
@@ -7157,6 +7667,132 @@ mod tests {
     }
 
     #[test]
+    fn sources_tab_adds_a_repository_and_collection_and_links_a_source_to_both() {
+        fn labels(shape: &egui::epaint::Shape, output: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => output.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        labels(shape, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn frame(ctx: &egui::Context, app: &mut EchelonApp) -> Vec<(String, egui::Pos2)> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 2600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.draw_app(ui),
+            );
+            let mut text = Vec::new();
+            for shape in &output.shapes {
+                labels(&shape.shape, &mut text);
+            }
+            text
+        }
+        fn click(ctx: &egui::Context, app: &mut EchelonApp, pos: egui::Pos2) {
+            for pressed in [true, false] {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1440.0, 2600.0),
+                        )),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ui| app.draw_app(ui),
+                );
+                let _ = output;
+            }
+        }
+        fn find(text: &[(String, egui::Pos2)], label: &str) -> egui::Pos2 {
+            // Last match, not first: an "Add X" section heading and its
+            // submit button share the same text, heading painted first.
+            text.iter()
+                .rev()
+                .find(|(found, _)| found == label)
+                .unwrap_or_else(|| panic!("label {label:?} not found in {text:?}"))
+                .1
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("sources-ui.ech"));
+        app.new_name = "Alex".into();
+        app.save_person();
+        app.profile_tab = ProfileTab::Sources;
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Palette::default_theme());
+
+        // Open the Repositories section and add one.
+        let text = frame(&ctx, &mut app);
+        click(&ctx, &mut app, find(&text, "Repositories"));
+        // Let the collapsing header's open animation settle.
+        for _ in 0..10 {
+            frame(&ctx, &mut app);
+        }
+        app.repository_name = "Family History Library".into();
+        let text = frame(&ctx, &mut app);
+        click(&ctx, &mut app, find(&text, "Add repository"));
+        let repositories = app.store.as_ref().unwrap().load_repositories().unwrap();
+        assert_eq!(repositories.len(), 1);
+        let repo_id = repositories[0].id.clone();
+
+        // Open the Collections section, pick the repository, and add one.
+        let text = frame(&ctx, &mut app);
+        click(&ctx, &mut app, find(&text, "Collections"));
+        for _ in 0..10 {
+            frame(&ctx, &mut app);
+        }
+        app.collection_name = "1900 US Census".into();
+        app.collection_repository_id = Some(repo_id.clone());
+        let text = frame(&ctx, &mut app);
+        click(&ctx, &mut app, find(&text, "Add collection"));
+        let collections = app.store.as_ref().unwrap().load_collections().unwrap();
+        assert_eq!(collections.len(), 1);
+        let collection_id = collections[0].id.clone();
+        assert_eq!(collections[0].repository.as_deref(), Some(repo_id.as_str()));
+
+        // Add a source and link it to both via the pickers' backing fields.
+        app.source_title = "Smith household, 1900 census".into();
+        app.source_repository_id = Some(repo_id.clone());
+        app.source_collection_id = Some(collection_id.clone());
+        let text = frame(&ctx, &mut app);
+        click(&ctx, &mut app, find(&text, "Add source"));
+
+        let sources = app.store.as_ref().unwrap().load_sources().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].repository_id.as_deref(), Some(repo_id.as_str()));
+        assert_eq!(
+            sources[0].collection_id.as_deref(),
+            Some(collection_id.as_str())
+        );
+        let text = frame(&ctx, &mut app);
+        assert!(
+            text.iter()
+                .any(|(label, _)| label == "Family History Library")
+        );
+        assert!(text.iter().any(|(label, _)| label == "1900 US Census"));
+    }
+
+    #[test]
     fn relationship_review_flags_a_cycle_from_import_and_links_back_to_the_profile() {
         fn labels(shape: &egui::epaint::Shape, output: &mut Vec<(String, egui::Pos2)>) {
             match shape {
@@ -7555,6 +8191,30 @@ mod tests {
             .set_partnership_type(&marriage.id, "Marriage")
             .unwrap();
         app.marriages[0].partnership_type = Some("Marriage".into());
+        app.export_gedcom_file(&target).unwrap();
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn gedcom_export_stops_when_a_source_is_linked_to_a_repository_or_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo-link.ech");
+        let mut app = EchelonApp::open(&path);
+        let store = app.store.as_mut().unwrap();
+        let source = store.add_source("Parish register", None).unwrap();
+        let repo = store
+            .add_repository("County Archive", None, None, None, None)
+            .unwrap();
+        store
+            .set_source_repository(&source.id, Some(&repo.id))
+            .unwrap();
+        let target = dir.path().join("repo-link.ged");
+        let error = app.export_gedcom_file(&target).unwrap_err();
+        assert!(error.contains("source record"), "{error}");
+        assert!(!target.exists());
+
+        let store = app.store.as_mut().unwrap();
+        store.set_source_repository(&source.id, None).unwrap();
         app.export_gedcom_file(&target).unwrap();
         assert!(target.exists());
     }

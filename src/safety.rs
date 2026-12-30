@@ -73,9 +73,11 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
             ("alias", "person_id,value", "person_id,value"),
             (
                 "source",
-                "id,title,detail,source_type,creator,publication,repository,source_date,transcription,research_notes",
+                "id,title,detail,source_type,creator,publication,repository,source_date,transcription,research_notes,quality,repository_id,collection_id",
                 "id",
             ),
+            ("repository", "id,name,address,url,contact,notes", "id"),
+            ("collection", "id,repository_id,name,description", "id"),
             (
                 "event",
                 "id,kind,person_id,partner_id,date,place,source_id,partnership_type",
@@ -145,7 +147,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 ("DELETE", insert("OLD"), delete("OLD")),
                 ("UPDATE", update("OLD", "NEW"), update("NEW", "OLD")),
             ] {
-                if trigger_version < 10 {
+                if trigger_version < 11 {
                     connection.execute_batch(&format!(
                         "DROP TRIGGER IF EXISTS _undo_{table}_{operation};"
                     ))?;
@@ -161,7 +163,7 @@ pub(crate) fn initialize_history(connection: &Connection) -> rusqlite::Result<()
                 ))?;
             }
         }
-        connection.execute("UPDATE _undo_meta SET trigger_version=10 WHERE id=1", [])?;
+        connection.execute("UPDATE _undo_meta SET trigger_version=11 WHERE id=1", [])?;
         connection.execute_batch("COMMIT;")
     })();
     if result.is_err() {
@@ -237,6 +239,9 @@ fn change_description(table: &str, operation: &str) -> String {
                     ("source_date", "Date"),
                     ("transcription", "Transcription"),
                     ("research_notes", "Research notes"),
+                    ("quality", "Quality"),
+                    ("repository_id", "Repository ID"),
+                    ("collection_id", "Collection ID"),
                 ]));
             }
             text
@@ -306,6 +311,30 @@ fn change_description(table: &str, operation: &str) -> String {
                     ("country", "Country"),
                     ("latitude", "Latitude"),
                     ("longitude", "Longitude"),
+                ]));
+            }
+            text
+        }
+        "repository" => {
+            let mut text = format!("'{verb} repository: ' || {row}.name");
+            if operation == "UPDATE" {
+                text.push_str(&differences(&[
+                    ("name", "Name"),
+                    ("address", "Address"),
+                    ("url", "URL"),
+                    ("contact", "Contact"),
+                    ("notes", "Notes"),
+                ]));
+            }
+            text
+        }
+        "collection" => {
+            let mut text = format!("'{verb} collection: ' || {row}.name");
+            if operation == "UPDATE" {
+                text.push_str(&differences(&[
+                    ("repository_id", "Repository ID"),
+                    ("name", "Name"),
+                    ("description", "Description"),
                 ]));
             }
             text
