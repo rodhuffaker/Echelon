@@ -175,8 +175,46 @@ struct EchelonApp {
     fact_citation_detail: String,
     editing_fact: Option<String>,
     fact_citing: Option<String>,
-    tree_cache: Option<(String, echelon::tree::Layout)>,
+    tree_cache: Option<(
+        String,
+        TreeDisplayMode,
+        echelon::tree::Layout,
+        std::collections::HashMap<(String, String), String>,
+    )>,
+    tree_mode: TreeDisplayMode,
     tree_labels: std::collections::HashMap<String, (String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TreeDisplayMode {
+    Ancestors,
+    Descendants,
+    #[default]
+    Hourglass,
+    Fan,
+    FamilyGroup,
+}
+
+impl TreeDisplayMode {
+    fn depths(self) -> (u32, u32) {
+        match self {
+            Self::Ancestors => (4, 0),
+            Self::Descendants => (0, 4),
+            Self::Hourglass => (4, 4),
+            Self::Fan => (4, 0),
+            Self::FamilyGroup => (0, 0),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ancestors => "Ancestors",
+            Self::Descendants => "Descendants",
+            Self::Hourglass => "Hourglass",
+            Self::Fan => "Fan",
+            Self::FamilyGroup => "Family group",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -546,6 +584,7 @@ impl EchelonApp {
             editing_fact: None,
             fact_citing: None,
             tree_cache: None,
+            tree_mode: TreeDisplayMode::default(),
             tree_labels: std::collections::HashMap::new(),
         }
     }
@@ -2058,9 +2097,12 @@ impl EchelonApp {
     }
 
     fn export_tree_svg(&mut self, path: &Path, focus: &str) -> Result<(), String> {
-        let lay = echelon::tree::layout(&self.links, focus, 4, 4);
+        let lay = self.build_tree_layout(focus, self.tree_mode);
         if lay.nodes.is_empty() {
             return Err("There is no family tree to export.".into());
+        }
+        if self.tree_mode == TreeDisplayMode::Fan {
+            return self.export_fan_tree_svg(path, focus, &lay);
         }
         let pal = Palette::by_name(&self.theme_name);
         let (col_w, row_h, box_w, box_h, pad) =
@@ -2090,6 +2132,7 @@ impl EchelonApp {
             .iter()
             .map(|n| (n.id.as_str(), (n.col, n.row)))
             .collect();
+        let relationship_labels = self.tree_relationship_labels(&lay);
         let rgb = |c: egui::Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
         let mut svg = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" viewBox=\"0 0 {width:.0} {height:.0}\">\n<rect width=\"100%\" height=\"100%\" fill=\"{}\"/>\n",
@@ -2113,6 +2156,11 @@ impl EchelonApp {
                 let to_y = right.1 + box_h / 2.0;
                 let mid_x = (from_x + to_x) / 2.0;
                 svg.push_str(&format!("<path d=\"M {from_x:.1} {from_y:.1} H {mid_x:.1} V {to_y:.1} H {to_x:.1}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.5\"/>\n", rgb(pal.hairline)));
+                if let Some(label) =
+                    relationship_labels.get(&(edge.parent.clone(), edge.child.clone()))
+                {
+                    svg.push_str(&format!("<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"10\" fill=\"{}\">{}</text>\n", mid_x + 3.0, (from_y + to_y) / 2.0 - 3.0, rgb(pal.muted), xml_escape(label)));
+                }
             }
         }
         for node in &lay.nodes {
@@ -2145,6 +2193,220 @@ impl EchelonApp {
         Ok(())
     }
 
+    fn export_fan_tree_svg(
+        &mut self,
+        path: &Path,
+        focus: &str,
+        layout: &echelon::tree::Layout,
+    ) -> Result<(), String> {
+        let max_generation = layout.nodes.iter().map(|node| -node.col).max().unwrap_or(0) as f64;
+        let radius_step = 190.0;
+        let radius = max_generation * radius_step;
+        let width = radius * 2.0 + 210.0;
+        let height = radius + 145.0;
+        let center = (width / 2.0, height - 82.0);
+        let positions = echelon::tree::fan_positions(layout, center.0, center.1, radius_step);
+        let labels = self.tree_relationship_labels(layout);
+        let pal = Palette::by_name(&self.theme_name);
+        let rgb =
+            |color: egui::Color32| format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b());
+        let mut svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" viewBox=\"0 0 {width:.0} {height:.0}\">\n<rect width=\"100%\" height=\"100%\" fill=\"{}\"/>\n",
+            rgb(pal.parchment)
+        );
+        for edge in &layout.edges {
+            if let (Some(&(px, py)), Some(&(cx, cy))) =
+                (positions.get(&edge.parent), positions.get(&edge.child))
+            {
+                svg.push_str(&format!(
+                    "<path d=\"M {px:.1} {py:.1} L {cx:.1} {cy:.1}\" stroke=\"{}\" stroke-width=\"1.5\"/>\n",
+                    rgb(pal.hairline)
+                ));
+                if let Some(label) = labels.get(&(edge.parent.clone(), edge.child.clone())) {
+                    let (x, y) = ((px + cx) / 2.0, (py + cy) / 2.0 - 4.0);
+                    svg.push_str(&format!(
+                        "<text x=\"{x:.1}\" y=\"{y:.1}\" font-family=\"sans-serif\" font-size=\"10\" fill=\"{}\">{}</text>\n",
+                        rgb(pal.muted),
+                        xml_escape(label)
+                    ));
+                }
+            }
+        }
+        for node in &layout.nodes {
+            let (x, y) = positions.get(&node.id).copied().unwrap_or(center);
+            let focused = node.id == focus;
+            let fill = if focused { pal.accent } else { pal.card };
+            let ink = if focused { pal.on_accent } else { pal.ink };
+            let secondary = if focused { pal.on_accent } else { pal.muted };
+            let (name, years) = self
+                .people
+                .iter()
+                .find(|person| person.id == node.id)
+                .map(|person| (person.name.clone(), short_years(person)))
+                .unwrap_or_else(|| (node.id.clone(), String::new()));
+            svg.push_str(&format!(
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"140\" height=\"44\" rx=\"8\" fill=\"{}\" stroke=\"{}\"/>\n<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"13\" fill=\"{}\">{}</text>\n<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"10\" fill=\"{}\">{}</text>\n",
+                x - 70.0,
+                y - 22.0,
+                rgb(fill),
+                rgb(pal.hairline),
+                y - 2.0,
+                rgb(ink),
+                xml_escape(&truncate(&name, 20)),
+                y + 13.0,
+                rgb(secondary),
+                xml_escape(if years.is_empty() { &node.id } else { &years })
+            ));
+        }
+        svg.push_str("</svg>\n");
+        std::fs::write(path, svg).map_err(|error| format!("Cannot write SVG: {error}"))?;
+        self.notice = format!(
+            "Exported {} family tree members to {}.",
+            layout.nodes.len(),
+            path.display()
+        );
+        Ok(())
+    }
+
+    fn tree_relationship_labels(
+        &self,
+        layout: &echelon::tree::Layout,
+    ) -> std::collections::HashMap<(String, String), String> {
+        let Some(store) = self.store.as_ref() else {
+            return std::collections::HashMap::new();
+        };
+        layout
+            .edges
+            .iter()
+            .filter_map(|edge| {
+                store
+                    .relationship_type(&edge.parent, &edge.child)
+                    .ok()
+                    .filter(|kind| !kind.eq_ignore_ascii_case("biological"))
+                    .map(|kind| ((edge.parent.clone(), edge.child.clone()), kind))
+            })
+            .collect()
+    }
+
+    fn build_tree_layout(&self, focus: &str, mode: TreeDisplayMode) -> echelon::tree::Layout {
+        if mode == TreeDisplayMode::FamilyGroup {
+            echelon::tree::family_group_layout(&self.links, &self.marriages, focus)
+        } else {
+            let (max_up, max_down) = mode.depths();
+            echelon::tree::layout(&self.links, focus, max_up, max_down)
+        }
+    }
+
+    fn draw_fan_tree(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: Palette,
+        focus: &str,
+        layout: &echelon::tree::Layout,
+        info: &std::collections::HashMap<String, (String, String)>,
+        relationship_labels: &std::collections::HashMap<(String, String), String>,
+    ) {
+        let max_generation = layout.nodes.iter().map(|node| -node.col).max().unwrap_or(0) as f32;
+        let radius_step = 190.0_f32;
+        let radius = max_generation * radius_step;
+        let size = egui::vec2(radius * 2.0 + 210.0, radius + 145.0);
+        let center = (size.x as f64 / 2.0, size.y as f64 - 82.0);
+        let positions =
+            echelon::tree::fan_positions(layout, center.0, center.1, radius_step as f64);
+        let mut clicked = None;
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                let point = |id: &str| {
+                    let (x, y) = positions.get(id).copied().unwrap_or(center);
+                    egui::pos2(rect.left() + x as f32, rect.top() + y as f32)
+                };
+                for edge in &layout.edges {
+                    let parent = point(&edge.parent);
+                    let child = point(&edge.child);
+                    painter.line_segment([parent, child], egui::Stroke::new(1.5_f32, pal.hairline));
+                    if let Some(label) =
+                        relationship_labels.get(&(edge.parent.clone(), edge.child.clone()))
+                    {
+                        let middle = parent.lerp(child, 0.5);
+                        painter.text(
+                            middle + egui::vec2(3.0, -4.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            label,
+                            egui::FontId::proportional(10.0),
+                            pal.muted,
+                        );
+                    }
+                }
+                let node_size = egui::vec2(140.0, 44.0);
+                for node in &layout.nodes {
+                    let center = point(&node.id);
+                    let node_rect = egui::Rect::from_center_size(center, node_size);
+                    if !ui.is_rect_visible(node_rect) {
+                        continue;
+                    }
+                    let response = ui.interact(
+                        node_rect,
+                        ui.id().with(("fan_node", &node.id)),
+                        egui::Sense::click(),
+                    );
+                    let is_focus = node.id == focus;
+                    let fill = if is_focus {
+                        pal.accent
+                    } else if response.hovered() {
+                        pal.accent_tint
+                    } else {
+                        pal.card
+                    };
+                    let text_color = if is_focus { pal.on_accent } else { pal.ink };
+                    painter.rect(
+                        node_rect,
+                        egui::CornerRadius::same(8),
+                        fill,
+                        egui::Stroke::new(1.0_f32, pal.hairline),
+                        egui::StrokeKind::Inside,
+                    );
+                    let (name, years) = info
+                        .get(&node.id)
+                        .cloned()
+                        .unwrap_or_else(|| (node.id.clone(), String::new()));
+                    painter.text(
+                        node_rect.center_top() + egui::vec2(0.0, 7.0),
+                        egui::Align2::CENTER_TOP,
+                        truncate(&name, 20),
+                        egui::FontId::proportional(13.0),
+                        text_color,
+                    );
+                    painter.text(
+                        node_rect.center_bottom() - egui::vec2(0.0, 5.0),
+                        egui::Align2::CENTER_BOTTOM,
+                        if years.is_empty() {
+                            node.id.clone()
+                        } else {
+                            years
+                        },
+                        egui::FontId::proportional(10.0),
+                        if is_focus { pal.on_accent } else { pal.muted },
+                    );
+                    if response.clicked() {
+                        clicked = Some(node.id.clone());
+                    }
+                }
+            });
+        if let Some(id) = clicked {
+            self.selected_id = Some(id);
+            self.editing_event = None;
+            self.pending_delete_event = None;
+            self.new_alias.clear();
+            self.selected_parent = None;
+            self.editing_id = None;
+            self.pending_unlink = None;
+            self.pending_delete = None;
+        }
+    }
+
     /// Draw the ancestor/descendant tree centered on the selected person.
     /// Nodes are clickable to re-center; the view scrolls in both directions.
     fn draw_tree_view(&mut self, ui: &mut egui::Ui, pal: Palette) {
@@ -2156,11 +2418,20 @@ impl EchelonApp {
             );
             return;
         };
-        if self.tree_cache.as_ref().is_none_or(|(id, _)| id != &focus) {
+        let mode = self.tree_mode;
+        if self
+            .tree_cache
+            .as_ref()
+            .is_none_or(|(id, cached_mode, _, _)| id != &focus || *cached_mode != mode)
+        {
             self.tree_cache = Some((
                 focus.clone(),
-                echelon::tree::layout(&self.links, &focus, 4, 4),
+                mode,
+                self.build_tree_layout(&focus, mode),
+                std::collections::HashMap::new(),
             ));
+            let labels = self.tree_relationship_labels(&self.tree_cache.as_ref().unwrap().2);
+            self.tree_cache.as_mut().unwrap().3 = labels;
         }
         if self.tree_labels.is_empty() {
             self.tree_labels = self
@@ -2169,19 +2440,25 @@ impl EchelonApp {
                 .map(|p| (p.id.clone(), (p.name.clone(), short_years(p))))
                 .collect();
         }
-        let lay = self.tree_cache.as_ref().unwrap().1.clone();
+        let lay = self.tree_cache.as_ref().unwrap().2.clone();
         let info = self.tree_labels.clone();
+        let relationship_labels = self.tree_cache.as_ref().unwrap().3.clone();
         if lay.nodes.is_empty() {
             ui.label("Nothing to show.");
             return;
         }
         let mut export_clicked = false;
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("Four generations each way")
-                    .small()
-                    .color(pal.muted),
-            );
+            ui.label("Chart:");
+            for mode in [
+                TreeDisplayMode::Ancestors,
+                TreeDisplayMode::Descendants,
+                TreeDisplayMode::Hourglass,
+                TreeDisplayMode::Fan,
+                TreeDisplayMode::FamilyGroup,
+            ] {
+                ui.selectable_value(&mut self.tree_mode, mode, mode.label());
+            }
             if ui.button("Export SVG…").clicked() {
                 export_clicked = true;
             }
@@ -2198,6 +2475,11 @@ impl EchelonApp {
                 .to_path_buf();
             self.set_database_task(Some(PickerTab::ExportTree));
             self.view = MainView::Database;
+            return;
+        }
+
+        if mode == TreeDisplayMode::Fan {
+            self.draw_fan_tree(ui, pal, &focus, &lay, &info, &relationship_labels);
             return;
         }
 
@@ -2268,6 +2550,17 @@ impl EchelonApp {
                             stroke,
                         );
                         painter.line_segment([egui::pos2(mid_x, to.y), to], stroke);
+                        if let Some(label) =
+                            relationship_labels.get(&(edge.parent.clone(), edge.child.clone()))
+                        {
+                            painter.text(
+                                egui::pos2(mid_x + 3.0, (from.y + to.y) / 2.0 - 4.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                label,
+                                egui::FontId::proportional(10.0),
+                                pal.muted,
+                            );
+                        }
                     }
                 }
 
@@ -10304,7 +10597,9 @@ mod tests {
         assert_eq!(app.search_cache.as_ref().unwrap().1.len(), 1);
         app.tree_cache = Some((
             parent.clone(),
+            TreeDisplayMode::Hourglass,
             echelon::tree::layout(&app.links, &parent, 4, 4),
+            std::collections::HashMap::new(),
         ));
         app.pending_delete = Some(parent);
         app.confirm_delete();

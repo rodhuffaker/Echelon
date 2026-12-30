@@ -1,5 +1,5 @@
-//! Pure layout for the ancestor/descendant tree view. Given the parent→child
-//! links and a focus person, assign each displayed person a column (generation
+//! Pure layouts for ancestor, descendant, hourglass, fan, and family group
+//! views. Given the parent→child links and a focus person, assign each displayed person a column (generation
 //! offset: negative = ancestors to the left, 0 = focus, positive = descendants
 //! to the right) and a fractional row. The GUI turns columns/rows into pixels
 //! and draws boxes + connectors; keeping the math here makes it testable.
@@ -29,7 +29,7 @@ pub struct Layout {
     pub edges: Vec<Edge>,
 }
 
-/// Build the hourglass layout centered on `focus`, walking up to `max_up`
+/// Build a layout centered on `focus`, walking up to `max_up`
 /// ancestor generations and `max_down` descendant generations. Missing focus or
 /// empty input yields an empty layout. Cycles/repeat visits along a path are cut
 /// off (treated as leaves) so the walk always terminates.
@@ -86,6 +86,162 @@ pub fn layout(links: &[(String, String)], focus: &str, max_up: u32, max_down: u3
         edges.push(edge);
     }
 
+    // Pedigree collapse can reach the same person through two ancestral
+    // paths. Keep one box per person, preferring the occurrence closest to
+    // the focus generation, and retain every distinct edge into that box.
+    let mut unique_nodes: Vec<Node> = Vec::new();
+    let mut node_index: HashMap<String, usize> = HashMap::new();
+    for node in nodes {
+        if let Some(index) = node_index.get(&node.id).copied() {
+            if node.col.abs() < unique_nodes[index].col.abs() {
+                unique_nodes[index] = node;
+            }
+        } else {
+            node_index.insert(node.id.clone(), unique_nodes.len());
+            unique_nodes.push(node);
+        }
+    }
+    let mut unique_edges = Vec::new();
+    let mut seen_edges = std::collections::HashSet::new();
+    for edge in edges {
+        if edge.parent != edge.child
+            && node_index.contains_key(&edge.parent)
+            && node_index.contains_key(&edge.child)
+            && seen_edges.insert((edge.parent.clone(), edge.child.clone()))
+        {
+            unique_edges.push(edge);
+        }
+    }
+    Layout {
+        nodes: unique_nodes,
+        edges: unique_edges,
+    }
+}
+
+/// Place an ancestor-only layout along a broad semicircular fan. The focus
+/// sits at the bottom center; each earlier generation occupies a larger arc.
+pub fn fan_positions(
+    layout: &Layout,
+    center_x: f64,
+    center_y: f64,
+    radius_step: f64,
+) -> HashMap<String, (f64, f64)> {
+    let mut generations: HashMap<i32, Vec<&Node>> = HashMap::new();
+    for node in &layout.nodes {
+        generations.entry(-node.col).or_default().push(node);
+    }
+    let mut positions = HashMap::new();
+    for (generation, nodes) in generations {
+        if generation <= 0 {
+            for node in nodes {
+                positions.insert(node.id.clone(), (center_x, center_y));
+            }
+            continue;
+        }
+        let mut nodes = nodes;
+        nodes.sort_by(|a, b| a.row.total_cmp(&b.row));
+        let radius = generation as f64 * radius_step;
+        let start = 165_f64.to_radians();
+        let end = 375_f64.to_radians();
+        for (index, node) in nodes.iter().enumerate() {
+            let fraction = if nodes.len() <= 1 {
+                0.5
+            } else {
+                index as f64 / (nodes.len() - 1) as f64
+            };
+            let angle = start + (end - start) * fraction;
+            positions.insert(
+                node.id.clone(),
+                (
+                    center_x + radius * angle.cos(),
+                    center_y + radius * angle.sin(),
+                ),
+            );
+        }
+    }
+    positions
+}
+
+/// Build a compact family group around one person: their parents, partners,
+/// and children. Partner links use the same edge shape as family links, while
+/// relationship labels are supplied separately by the application.
+pub fn family_group_layout(
+    links: &[(String, String)],
+    marriages: &[crate::Event],
+    focus: &str,
+) -> Layout {
+    let parents: Vec<&str> = links
+        .iter()
+        .filter(|(_, child)| child == focus)
+        .map(|(parent, _)| parent.as_str())
+        .collect();
+    let children: Vec<&str> = links
+        .iter()
+        .filter(|(parent, _)| parent == focus)
+        .map(|(_, child)| child.as_str())
+        .collect();
+    let mut partners: Vec<&str> = marriages
+        .iter()
+        .filter_map(|marriage| {
+            if marriage.person == focus {
+                marriage.partner.as_deref()
+            } else if marriage.partner.as_deref() == Some(focus) {
+                Some(marriage.person.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    partners.sort_by_key(|id| id_num(id));
+    partners.dedup();
+
+    let mut nodes = vec![Node {
+        id: focus.to_owned(),
+        col: 0,
+        row: 0.0,
+    }];
+    let mut edges = Vec::new();
+    let mut included = std::collections::HashSet::from([focus.to_owned()]);
+    let mut add_group = |ids: Vec<&str>, col: i32, link_focus: bool| {
+        let count = ids.len();
+        for (index, id) in ids.into_iter().enumerate() {
+            if !included.insert(id.to_owned()) {
+                continue;
+            }
+            let row = index as f64 - (count.saturating_sub(1) as f64 / 2.0);
+            nodes.push(Node {
+                id: id.to_owned(),
+                col,
+                row,
+            });
+            if link_focus {
+                let (parent, child) = if col < 0 || col == 2 {
+                    if col < 0 { (id, focus) } else { (focus, id) }
+                } else {
+                    (focus, id)
+                };
+                edges.push(Edge {
+                    parent: parent.to_owned(),
+                    child: child.to_owned(),
+                });
+            }
+        }
+    };
+    add_group(parents.clone(), -1, true);
+    add_group(partners.clone(), 1, true);
+    add_group(children.clone(), 2, true);
+    for (parent, child) in links {
+        if included.contains(parent) && included.contains(child) {
+            edges.push(Edge {
+                parent: parent.clone(),
+                child: child.clone(),
+            });
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    edges.retain(|edge| {
+        edge.parent != edge.child && seen.insert((edge.parent.clone(), edge.child.clone()))
+    });
     Layout { nodes, edges }
 }
 

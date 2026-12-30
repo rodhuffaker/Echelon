@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.2.0] - 2026-12-30
+
 ### Fixed
 - Schema upgrades to v11–v13 (source metadata, fact status, date qualifier)
   no longer fail with a "duplicate column" error when a database's recorded
@@ -12,6 +14,9 @@
   warning at all. They now round-trip through a level-1 NOTE tag.
 
 ### Added
+- Tree view now switches between ancestor, descendant, hourglass, fan, and
+  family group charts. Shared ancestors appear once, non-biological parent
+  links are labeled, and SVG export follows the selected chart mode.
 - GEDCOM export now offers controls to omit people without a recorded death
   date and to include private notes/research text. Living-person filtering
   removes linked records; a separate control governs unsupported records that

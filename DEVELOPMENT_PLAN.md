@@ -195,7 +195,7 @@ restored.
 
 **Goal:** help users understand and share the family history they have built.
 
-- [ ] Expand tree views for ancestors, descendants, hourglass, fan, and family
+- [x] Expand tree views for ancestors, descendants, hourglass, fan, and family
       group charts with relationship labels and pedigree collapse handling.
 - [ ] Add a timeline that combines facts and events, distinguishes uncertainty,
       and can filter by person, family, place, and source.
