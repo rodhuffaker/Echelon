@@ -10,6 +10,15 @@
   `fact_place` table creation is likewise idempotent.
 
 ### Added
+- GEDCOM export and import now round-trip parent-child relationship type
+  (via the standard FAMC/PEDI tag, with a stable non-standard PEDI word for
+  the three types 5.5.1 has no tag for) and marriage partnership type (via
+  the standard MARR/TYPE subordinate). A child whose parents disagree on
+  its relationship type still stops export, since GEDCOM has only one PEDI
+  per child/family link; every other case that used to stop export for
+  either field now exports normally. Importing an unrecognized MARR TYPE
+  value from another program maps to "Unknown" rather than failing the
+  import.
 - A Media tab on each profile manages images, documents, audio, and video
   by reference: a file path, a kind, an optional caption, date, place, and
   source link, free-text notes (a transcription or description), and links

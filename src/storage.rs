@@ -704,15 +704,29 @@ impl Store {
                 }
             }
         }
+        let relationship_type_of: std::collections::HashMap<(&str, &str), &str> = tree
+            .relationship_types
+            .iter()
+            .map(|(parent, child, kind)| {
+                (
+                    (parent.as_str(), child.as_str()),
+                    crate::gedcom::normalize_relationship_type(kind),
+                )
+            })
+            .collect();
         for (parent_xref, child_xref) in &tree.links {
             if let (Some(&parent_id), Some(&child_id)) = (
                 id_of.get(parent_xref.as_str()),
                 id_of.get(child_xref.as_str()),
             ) {
                 if parent_id != child_id {
+                    let relationship_type = relationship_type_of
+                        .get(&(parent_xref.as_str(), child_xref.as_str()))
+                        .copied()
+                        .unwrap_or("Biological");
                     tx.execute(
-                        "INSERT OR IGNORE INTO parent_child(parent_id, child_id) VALUES (?1, ?2)",
-                        params![parent_id, child_id],
+                        "INSERT OR IGNORE INTO parent_child(parent_id, child_id, relationship_type) VALUES (?1, ?2, ?3)",
+                        params![parent_id, child_id, relationship_type],
                     )?;
                 }
             }
@@ -731,9 +745,14 @@ impl Store {
             ) {
                 if person != partner {
                     let source_id = marriage.source.as_deref().and_then(|xref| source_id_of.get(xref).copied());
+                    let partnership_type = marriage
+                        .partnership_type
+                        .as_deref()
+                        .map(crate::gedcom::normalize_partnership_type)
+                        .unwrap_or("Marriage");
                     tx.execute(
-                        "INSERT INTO event(kind, person_id, partner_id, date, place, source_id) VALUES ('Marriage', ?1, ?2, ?3, ?4, ?5)",
-                        params![person, partner, clean_optional(marriage.date.as_deref()), clean_optional(marriage.place.as_deref()), source_id],
+                        "INSERT INTO event(kind, person_id, partner_id, date, place, source_id, partnership_type) VALUES ('Marriage', ?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![person, partner, clean_optional(marriage.date.as_deref()), clean_optional(marriage.place.as_deref()), source_id, partnership_type],
                     )?;
                 }
             }

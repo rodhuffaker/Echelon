@@ -1466,33 +1466,21 @@ impl EchelonApp {
                 "GEDCOM export stopped: the current export path cannot preserve metadata on {enriched_source_count} source record(s). The database was not changed."
             ));
         }
-        let non_biological_count = self
+        let relationship_types = self
             .links
             .iter()
-            .try_fold(0usize, |count, (parent, child)| {
+            .map(|(parent, child)| {
                 store
                     .relationship_type(parent, child)
-                    .map(|kind| count + usize::from(kind != "Biological"))
+                    .map(|kind| (parent.clone(), child.clone(), kind))
             })
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("Cannot check relationship types before export: {error}"))?;
-        if non_biological_count > 0 {
+        let mixed_relationship_count =
+            echelon::gedcom::mixed_relationship_types(&self.links, &relationship_types).len();
+        if mixed_relationship_count > 0 {
             return Err(format!(
-                "GEDCOM export stopped: the current export path cannot preserve the recorded relationship type on {non_biological_count} parent/child link(s) (adoptive, step, foster, guardian, or other). The database was not changed."
-            ));
-        }
-        let non_marriage_partnership_count = self
-            .marriages
-            .iter()
-            .filter(|marriage| {
-                marriage
-                    .partnership_type
-                    .as_deref()
-                    .is_some_and(|kind| kind != "Marriage")
-            })
-            .count();
-        if non_marriage_partnership_count > 0 {
-            return Err(format!(
-                "GEDCOM export stopped: the current export path cannot preserve the recorded partnership type on {non_marriage_partnership_count} spouse link(s) (civil union, religious union, informal, or unknown). The database was not changed."
+                "GEDCOM export stopped: {mixed_relationship_count} child/parent link(s) have a different recorded relationship type from their other parent in the same family (for example biological with one parent, adoptive with the other). The current export path can only record one type per child/family link. The database was not changed."
             ));
         }
         let media_count = store
@@ -1510,6 +1498,7 @@ impl EchelonApp {
             &self.marriages,
             &events,
             &sources,
+            &relationship_types,
         );
         std::fs::write(path, text).map_err(|error| format!("Cannot write file: {error}"))?;
         self.notice = format!(
@@ -9257,7 +9246,7 @@ mod tests {
     }
 
     #[test]
-    fn gedcom_export_stops_when_a_non_biological_relationship_is_recorded() {
+    fn gedcom_export_and_import_round_trip_a_non_biological_relationship_type() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("adoption.ech");
         let mut app = EchelonApp::open(&path);
@@ -9274,22 +9263,70 @@ mod tests {
             .unwrap();
         app.links.push((parent.clone(), child.clone()));
         let target = dir.path().join("adoption.ged");
-        let error = app.export_gedcom_file(&target).unwrap_err();
-        assert!(error.contains("relationship type"), "{error}");
-        assert!(!target.exists());
+        app.export_gedcom_file(&target).unwrap();
+        assert!(target.exists());
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains("2 PEDI adopted"), "{text}");
 
-        // A plain biological link still exports normally.
+        let tree = echelon::gedcom::parse(&text).unwrap();
+        let reimported = dir.path().join("adoption-reimport.ech");
+        let mut app2 = EchelonApp::open(&reimported);
+        app2.store.as_mut().unwrap().import_gedcom(&tree).unwrap();
+        let people = app2.store.as_ref().unwrap().load_people().unwrap();
+        let reimported_parent = people.iter().find(|p| p.name == "Parent").unwrap();
+        let reimported_child = people.iter().find(|p| p.name == "Child").unwrap();
+        assert_eq!(
+            app2.store
+                .as_ref()
+                .unwrap()
+                .relationship_type(&reimported_parent.id, &reimported_child.id)
+                .unwrap(),
+            "Adoptive"
+        );
+
+        // A plain biological link still exports with no PEDI tag.
         app.store
             .as_mut()
             .unwrap()
             .set_relationship_type(&parent, &child, "Biological")
             .unwrap();
         app.export_gedcom_file(&target).unwrap();
-        assert!(target.exists());
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(!text.contains("PEDI"), "{text}");
     }
 
     #[test]
-    fn gedcom_export_stops_when_a_non_marriage_partnership_is_recorded() {
+    fn gedcom_export_stops_when_a_childs_two_parents_disagree_on_relationship_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.ech");
+        let mut app = EchelonApp::open(&path);
+        app.new_name = "Mom".into();
+        app.save_person();
+        let mom = app.selected_id.clone().unwrap();
+        app.new_name = "Stepdad".into();
+        app.save_person();
+        let stepdad = app.selected_id.clone().unwrap();
+        app.new_name = "Kid".into();
+        app.save_person();
+        let kid = app.selected_id.clone().unwrap();
+        let store = app.store.as_mut().unwrap();
+        store
+            .add_parent_with_type(&mom, &kid, "Biological")
+            .unwrap();
+        store.add_parent_with_type(&stepdad, &kid, "Step").unwrap();
+        app.links.push((mom.clone(), kid.clone()));
+        app.links.push((stepdad.clone(), kid.clone()));
+        let target = dir.path().join("mixed.ged");
+        let error = app.export_gedcom_file(&target).unwrap_err();
+        assert!(
+            error.contains("different recorded relationship type"),
+            "{error}"
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn gedcom_export_and_import_round_trip_a_non_marriage_partnership_type() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("civil-union.ech");
         let mut app = EchelonApp::open(&path);
@@ -9307,11 +9344,23 @@ mod tests {
             .unwrap();
         app.marriages.push(marriage.clone());
         let target = dir.path().join("civil-union.ged");
-        let error = app.export_gedcom_file(&target).unwrap_err();
-        assert!(error.contains("partnership type"), "{error}");
-        assert!(!target.exists());
+        app.export_gedcom_file(&target).unwrap();
+        assert!(target.exists());
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains("2 TYPE Civil union"), "{text}");
 
-        // A plain marriage still exports normally.
+        let tree = echelon::gedcom::parse(&text).unwrap();
+        let reimported = dir.path().join("civil-union-reimport.ech");
+        let mut app2 = EchelonApp::open(&reimported);
+        app2.store.as_mut().unwrap().import_gedcom(&tree).unwrap();
+        let marriages = app2.store.as_ref().unwrap().load_marriages().unwrap();
+        assert_eq!(marriages.len(), 1);
+        assert_eq!(
+            marriages[0].partnership_type.as_deref(),
+            Some("Civil union")
+        );
+
+        // A plain marriage still exports and round-trips normally.
         app.store
             .as_mut()
             .unwrap()
@@ -9319,7 +9368,8 @@ mod tests {
             .unwrap();
         app.marriages[0].partnership_type = Some("Marriage".into());
         app.export_gedcom_file(&target).unwrap();
-        assert!(target.exists());
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(!text.contains("TYPE"), "{text}");
     }
 
     #[test]

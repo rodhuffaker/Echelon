@@ -24,8 +24,9 @@ impossible dates, duplicate marriages, and contradictory links, reusable
 repository and collection records a source can link to, prioritized
 research tasks with a cross-tree research queue, media attachments (images,
 documents, audio, video) with thumbnails, a viewer, and missing-file
-detection, GEDCOM import/export, undo/redo, backups, themes, and SVG tree
-export. The latest test run passed 144 tests with 1 ignored.
+detection, GEDCOM import/export (now including relationship and
+partnership types), undo/redo, backups, themes, and SVG tree export. The
+latest test run passed 150 tests with 1 ignored.
 
 The main limitations are structural: facts and citations are still relatively
 simple, dates and places are mostly free text, GEDCOM support is a focused
@@ -274,6 +275,27 @@ Deleting a person or source detaches its link; deleting a media record
 never touches the file on disk. GEDCOM export stops whenever any media
 record exists, the same guard pattern used elsewhere, until an OBJE
 round-trip is built under Milestone 5.
+
+Milestone 5 has started on its first item (expanded GEDCOM round-trip).
+Parent-child relationship type now round-trips through GEDCOM's FAMC/PEDI
+tag: Adoptive, Step, Foster, Guardian, and Other each write a PEDI value
+(the standard "adopted"/"foster" for the first two, a non-standard but
+stable lowercase word for the rest, since 5.5.1's controlled PEDI
+vocabulary has no room for them); Biological writes no PEDI tag at all, the
+default a reader assumes. A child whose parents disagree on its
+relationship type (GEDCOM allows one PEDI per child/family link, not one
+per parent) still stops export with a clear message, via
+`gedcom::mixed_relationship_types`; this is now the only case that does.
+Partnership type round-trips through the standard MARR/TYPE subordinate:
+Civil union, Religious union, and Informal write their label as-is, plain
+Marriage writes no TYPE line, and an unrecognized TYPE value from a
+third-party file imports as "Unknown" rather than failing the whole import.
+Importing a GEDCOM file now also writes relationship types back via
+`normalize_relationship_type`/`normalize_partnership_type`. Remaining under
+this item: facts and their citations, enriched source metadata (and a real
+REPO record for `Repository`/`Collection`), notes, and media (OBJE) — each
+still stops export today, and a documented supported-tag matrix and
+round-trip fixtures are still to come.
 
 ## Scope boundary
 

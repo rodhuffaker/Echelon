@@ -20,6 +20,10 @@ pub struct GedcomPerson {
 pub struct GedcomTree {
     pub people: Vec<GedcomPerson>,
     pub links: Vec<(String, String)>,
+    /// `(parent_xref, child_xref, type)` for each link whose FAMC carried a
+    /// PEDI value; links not listed here default to Biological. `type` is
+    /// the raw PEDI text — pass it through `normalize_relationship_type`.
+    pub relationship_types: Vec<(String, String, String)>,
     pub marriages: Vec<GedcomMarriage>,
     pub events: Vec<GedcomEvent>,
     pub sources: Vec<GedcomSource>,
@@ -49,6 +53,9 @@ pub struct GedcomMarriage {
     pub date: Option<String>,
     pub place: Option<String>,
     pub source: Option<String>,
+    /// The MARR event's TYPE subordinate, e.g. "Civil union". `None` means a
+    /// plain marriage (GEDCOM has no tag for the "Marriage" case itself).
+    pub partnership_type: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -133,6 +140,7 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
     let mut marriage_date = None;
     let mut marriage_place = None;
     let mut marriage_source = None;
+    let mut marriage_type = None;
     let mut in_marriage = false;
     let mut in_family = false;
 
@@ -142,6 +150,14 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
     // Current family: parents and children accumulated until the record ends.
     let mut fam_parents: Vec<String> = Vec::new();
     let mut fam_children: Vec<String> = Vec::new();
+    // Parents of each FAM, by xref, so a child's FAMC/PEDI can later be
+    // turned into (parent_xref, child_xref, type) relationship entries.
+    let mut fam_parents_by_xref: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut cur_fam_xref: Option<String> = None;
+    // The FAMC this person's next PEDI (if any) belongs to.
+    let mut current_famc: Option<String> = None;
+    let mut famc_pedi: Vec<(String, String, String)> = Vec::new();
 
     let flush_family = |parents: &mut Vec<String>,
                         children: &mut Vec<String>,
@@ -149,7 +165,8 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                         marriages: &mut Vec<GedcomMarriage>,
                         date: &mut Option<String>,
                         place: &mut Option<String>,
-                        source: &mut Option<String>| {
+                        source: &mut Option<String>,
+                        partnership_type: &mut Option<String>| {
         if parents.len() == 2 && parents[0] != parents[1] {
             marriages.push(GedcomMarriage {
                 first: parents[0].clone(),
@@ -157,11 +174,13 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                 date: date.take(),
                 place: place.take(),
                 source: source.take(),
+                partnership_type: partnership_type.take(),
             });
         }
         *date = None;
         *place = None;
         *source = None;
+        *partnership_type = None;
         for parent in parents.iter() {
             for child in children.iter() {
                 links.push((parent.clone(), child.clone()));
@@ -186,11 +205,18 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                 &mut marriage_date,
                 &mut marriage_place,
                 &mut marriage_source,
+                &mut marriage_type,
             );
             in_family = line.tag == "FAM";
             in_marriage = false;
             cur_person = None;
             event = Event::None;
+            current_famc = None;
+            cur_fam_xref = if line.tag == "FAM" {
+                line.xref.map(str::to_owned)
+            } else {
+                None
+            };
             match line.tag {
                 "INDI" => {
                     if let Some(xref) = line.xref {
@@ -209,6 +235,9 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
 
         if let Some(index) = cur_person {
             let person = &mut people[index];
+            if line.level == 1 && line.tag != "FAMC" {
+                current_famc = None;
+            }
             match (line.level, line.tag) {
                 (1, "NAME") => {
                     event = Event::None;
@@ -229,9 +258,14 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                 }
                 (1, "BIRT") => event = Event::Birth,
                 (1, "DEAT") => event = Event::Death,
-                (1, "FAMC" | "FAMS" | "NOTE" | "CHAN" | "RFN" | "RIN" | "SOUR") => {
-                    event = Event::None
+                (1, "FAMC") => {
+                    event = Event::None;
+                    current_famc = line
+                        .xref
+                        .map(str::to_owned)
+                        .or_else(|| line.value.map(|v| v.trim_matches('@').to_owned()));
                 }
+                (1, "FAMS" | "NOTE" | "CHAN" | "RFN" | "RIN" | "SOUR") => event = Event::None,
                 (1, tag) => {
                     let kind = if tag == "EVEN" { "Event" } else { tag };
                     events.push(GedcomEvent {
@@ -274,6 +308,11 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                             .or_else(|| line.value.map(|value| value.trim_matches('@').to_owned()));
                     }
                 }
+                (2, "PEDI") => {
+                    if let (Some(fam_xref), Some(pedi)) = (&current_famc, line.value) {
+                        famc_pedi.push((person.xref.clone(), fam_xref.clone(), pedi.to_owned()));
+                    }
+                }
                 _ => {}
             }
         } else if in_family {
@@ -290,6 +329,7 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                             .map(str::to_owned)
                             .or_else(|| line.value.map(|value| value.trim_matches('@').to_owned()))
                     }
+                    "TYPE" => marriage_type = line.value.map(str::to_owned),
                     _ => {}
                 }
             }
@@ -300,6 +340,12 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                 "HUSB" | "WIFE" => {
                     if let Some(xref) = line.xref.or(line.value.map(|v| v.trim_matches('@'))) {
                         fam_parents.push(xref.to_owned());
+                        if let Some(fam_xref) = &cur_fam_xref {
+                            fam_parents_by_xref
+                                .entry(fam_xref.clone())
+                                .or_default()
+                                .push(xref.to_owned());
+                        }
                     }
                 }
                 "CHIL" => {
@@ -319,6 +365,7 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
         &mut marriage_date,
         &mut marriage_place,
         &mut marriage_source,
+        &mut marriage_type,
     );
 
     if people.is_empty() {
@@ -353,9 +400,20 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
             }
         }
     }
+
+    let mut relationship_types = Vec::new();
+    for (child_xref, fam_xref, pedi) in &famc_pedi {
+        if let Some(parents) = fam_parents_by_xref.get(fam_xref) {
+            for parent_xref in parents {
+                relationship_types.push((parent_xref.clone(), child_xref.clone(), pedi.clone()));
+            }
+        }
+    }
+
     Ok(GedcomTree {
         people,
         links,
+        relationship_types,
         marriages,
         events,
         sources,
@@ -390,6 +448,81 @@ fn gedcom_sex(value: &str) -> Option<String> {
     }
 }
 
+/// Matches a GEDCOM MARR TYPE (or an imported partnership type) against
+/// Echelon's fixed set, case-insensitively; anything unrecognized becomes
+/// "Unknown" rather than silently dropping the marriage. The plain
+/// "Marriage" case is never written as a TYPE value in the first place.
+pub fn normalize_partnership_type(value: &str) -> &'static str {
+    let lower = value.trim().to_lowercase();
+    match lower.as_str() {
+        "marriage" => "Marriage",
+        "civil union" => "Civil union",
+        "religious union" => "Religious union",
+        "informal" => "Informal",
+        _ => "Unknown",
+    }
+}
+
+/// Matches a GEDCOM FAMC PEDI value (or an imported relationship type)
+/// against Echelon's fixed set, case-insensitively; anything unrecognized
+/// becomes "Other" rather than silently dropping the link. GEDCOM 5.5.1's
+/// controlled PEDI vocabulary (birth/adopted/foster/sealing) covers three of
+/// our six types; the rest are written as non-standard PEDI text so our own
+/// reader still recovers them exactly.
+pub fn normalize_relationship_type(value: &str) -> &'static str {
+    let lower = value.trim().to_lowercase();
+    match lower.as_str() {
+        "birth" => "Biological",
+        "adopted" => "Adoptive",
+        "step" => "Step",
+        "foster" => "Foster",
+        "guardian" => "Guardian",
+        _ => "Other",
+    }
+}
+
+/// The PEDI value to write for a relationship type; `None` for the default
+/// Biological case, which GEDCOM readers already assume absent a PEDI tag.
+fn gedcom_pedi(relationship_type: &str) -> Option<&'static str> {
+    match relationship_type {
+        "Adoptive" => Some("adopted"),
+        "Step" => Some("step"),
+        "Foster" => Some("foster"),
+        "Guardian" => Some("guardian"),
+        "Other" => Some("other"),
+        _ => None,
+    }
+}
+
+/// Child ids whose parents disagree on their relationship type, e.g. a
+/// biological mother and an adoptive father recorded differently for the
+/// same child. GEDCOM's FAMC carries one PEDI value per child-family link,
+/// so this split cannot be written; callers should check this before
+/// exporting and stop rather than have `write_with_data` silently pick one.
+pub fn mixed_relationship_types(
+    links: &[(String, String)],
+    relationship_types: &[(String, String, String)],
+) -> Vec<String> {
+    let lookup: std::collections::HashMap<(&str, &str), &str> = relationship_types
+        .iter()
+        .map(|(parent, child, kind)| ((parent.as_str(), child.as_str()), kind.as_str()))
+        .collect();
+    let mut types_by_child: std::collections::HashMap<&str, Vec<&str>> =
+        std::collections::HashMap::new();
+    for (parent, child) in links {
+        let kind = lookup
+            .get(&(parent.as_str(), child.as_str()))
+            .copied()
+            .unwrap_or("Biological");
+        types_by_child.entry(child.as_str()).or_default().push(kind);
+    }
+    types_by_child
+        .into_iter()
+        .filter(|(_, kinds)| kinds.iter().any(|kind| *kind != kinds[0]))
+        .map(|(child, _)| child.to_owned())
+        .collect()
+}
+
 /// Serialize people and parent/child links into a GEDCOM 5.5.1 document.
 ///
 /// Person ids (`I1`, `I2`, …) are reused verbatim as INDI cross-references.
@@ -408,16 +541,24 @@ pub fn write_with_marriages(
     links: &[(String, String)],
     marriages: &[crate::Event],
 ) -> String {
-    write_with_data(people, links, marriages, &[], &[])
+    write_with_data(people, links, marriages, &[], &[], &[])
 }
 
 /// Serialize people, relationships, life events, and source citations.
+///
+/// `relationship_types` is `(parent_id, child_id, type)`; a pair not listed
+/// is written as the default Biological (no PEDI tag). When a child has more
+/// than one recorded type across its parents in the same family, GEDCOM's
+/// one-PEDI-per-FAMC model cannot represent that split; callers should check
+/// for this before calling (see `mixed_relationship_types`) and stop export
+/// instead of silently picking one.
 pub fn write_with_data(
     people: &[crate::Person],
     links: &[(String, String)],
     marriages: &[crate::Event],
     events: &[crate::Event],
     sources: &[crate::Source],
+    relationship_types: &[(String, String, String)],
 ) -> String {
     use std::collections::BTreeMap;
 
@@ -428,6 +569,10 @@ pub fn write_with_data(
     let valid_ids: std::collections::HashSet<&str> = people.iter().map(|p| p.id.as_str()).collect();
     let valid_sources: std::collections::HashSet<&str> =
         sources.iter().map(|s| s.id.as_str()).collect();
+    let relationship_type_of: std::collections::HashMap<(&str, &str), &str> = relationship_types
+        .iter()
+        .map(|(parent, child, kind)| ((parent.as_str(), child.as_str()), kind.as_str()))
+        .collect();
 
     // Group children by their sorted set of parents.
     let mut parents_of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -468,6 +613,10 @@ pub fn write_with_data(
     let mut fam_list: Vec<(String, Vec<&str>, Vec<&str>)> = Vec::new();
     let mut fams: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut famc: BTreeMap<&str, String> = BTreeMap::new();
+    // The relationship type to write as this child's FAMC PEDI, resolved
+    // once all of a child's parents in this family agree; `None` means the
+    // default Biological (no PEDI tag written).
+    let mut famc_pedi: BTreeMap<&str, Option<&str>> = BTreeMap::new();
     for (index, (parents, children)) in families.iter().enumerate() {
         let fam_id = format!("F{}", index + 1);
         for parent in parents {
@@ -476,6 +625,20 @@ pub fn write_with_data(
         for child in children {
             // A child keeps the first family it appears in (one FAMC in 5.5.1).
             famc.entry(child).or_insert_with(|| fam_id.clone());
+            famc_pedi.entry(child).or_insert_with(|| {
+                let mut types = parents.iter().map(|parent| {
+                    relationship_type_of
+                        .get(&(*parent, *child))
+                        .copied()
+                        .unwrap_or("Biological")
+                });
+                let first = types.next().unwrap_or("Biological");
+                if types.all(|kind| kind == first) {
+                    gedcom_pedi(first)
+                } else {
+                    None
+                }
+            });
         }
         fam_list.push((fam_id, parents.clone(), children.clone()));
     }
@@ -558,6 +721,9 @@ pub fn write_with_data(
         }
         if let Some(fam_id) = famc.get(id) {
             out.push_str(&format!("1 FAMC @{fam_id}@\n"));
+            if let Some(Some(pedi)) = famc_pedi.get(id) {
+                out.push_str(&format!("2 PEDI {pedi}\n"));
+            }
         }
         if let Some(ids) = fams.get(id) {
             for fam_id in ids {
@@ -594,10 +760,33 @@ pub fn write_with_data(
             out.push_str(&format!("1 WIFE @{w}@\n"));
         }
         if let Some(marriage) = marriage_of.get(parents) {
-            if marriage.date.is_none() && marriage.place.is_none() {
+            let partnership_type = marriage
+                .partnership_type
+                .as_deref()
+                .filter(|kind| !kind.trim().is_empty() && *kind != "Marriage");
+            let date = marriage
+                .date
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let place = marriage
+                .place
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            if date.is_none() && place.is_none() && partnership_type.is_none() {
                 out.push_str("1 MARR Y\n");
             } else {
-                write_event(&mut out, "MARR", &marriage.date, &marriage.place);
+                out.push_str("1 MARR\n");
+                if let Some(date) = date {
+                    out.push_str(&format!("2 DATE {date}\n"));
+                }
+                if let Some(place) = place {
+                    out.push_str(&format!("2 PLAC {place}\n"));
+                }
+                if let Some(kind) = partnership_type {
+                    out.push_str(&format!("2 TYPE {kind}\n"));
+                }
             }
             if let Some(source) = marriage
                 .source
@@ -733,6 +922,118 @@ mod tests {
         assert!(text.contains("1 WIFE @I2@"));
         assert!(text.contains("1 CHIL @I3@"));
         assert!(text.contains("0 @F1@ FAM"));
+    }
+
+    #[test]
+    fn marriage_partnership_type_round_trips_through_marr_type() {
+        let mut dad = person("I1", "Dad One");
+        dad.sex = Some("M".into());
+        let mom = person("I2", "Mom Two");
+        let marriage = crate::Event {
+            id: "E1".into(),
+            kind: "Marriage".into(),
+            person: "I1".into(),
+            partner: Some("I2".into()),
+            date: None,
+            place: None,
+            source: None,
+            partnership_type: Some("Civil union".into()),
+        };
+        let text = write_with_marriages(&[dad, mom], &[], std::slice::from_ref(&marriage));
+        assert!(text.contains("2 TYPE Civil union"), "{text}");
+        let tree = parse(&text).unwrap();
+        assert_eq!(tree.marriages.len(), 1);
+        assert_eq!(
+            tree.marriages[0].partnership_type.as_deref(),
+            Some("Civil union")
+        );
+
+        // A plain marriage writes no TYPE line at all.
+        let plain = crate::Event {
+            partnership_type: Some("Marriage".into()),
+            ..marriage
+        };
+        let text = write_with_marriages(&[person("I1", "Dad"), person("I2", "Mom")], &[], &[plain]);
+        assert!(!text.contains("TYPE"), "{text}");
+    }
+
+    #[test]
+    fn unrecognized_marr_type_normalizes_to_unknown_rather_than_dropping_the_marriage() {
+        let text = "\
+0 HEAD
+0 @I1@ INDI
+1 NAME Dad /One/
+0 @I2@ INDI
+1 NAME Mom /Two/
+0 @F1@ FAM
+1 HUSB @I1@
+1 WIFE @I2@
+1 MARR
+2 TYPE Common Law
+0 TRLR
+";
+        let tree = parse(text).unwrap();
+        assert_eq!(tree.marriages.len(), 1);
+        assert_eq!(
+            normalize_partnership_type(tree.marriages[0].partnership_type.as_deref().unwrap()),
+            "Unknown"
+        );
+    }
+
+    #[test]
+    fn relationship_type_round_trips_through_famc_pedi() {
+        let dad = person("I1", "Dad One");
+        let mom = person("I2", "Mom Two");
+        let kid = person("I3", "Kid Three");
+        let people = vec![dad, mom, kid];
+        let links = vec![
+            ("I1".to_string(), "I3".to_string()),
+            ("I2".to_string(), "I3".to_string()),
+        ];
+        let relationship_types = vec![
+            ("I1".to_string(), "I3".to_string(), "Adoptive".to_string()),
+            ("I2".to_string(), "I3".to_string(), "Adoptive".to_string()),
+        ];
+        let text = write_with_data(&people, &links, &[], &[], &[], &relationship_types);
+        assert!(text.contains("2 PEDI adopted"), "{text}");
+
+        let tree = parse(&text).unwrap();
+        let mut types = tree.relationship_types.clone();
+        types.sort();
+        let mut expected = vec![
+            ("I1".to_string(), "I3".to_string(), "adopted".to_string()),
+            ("I2".to_string(), "I3".to_string(), "adopted".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(types, expected);
+    }
+
+    #[test]
+    fn biological_relationship_type_writes_no_pedi_tag() {
+        let people = vec![person("I1", "Dad"), person("I2", "Kid")];
+        let links = vec![("I1".to_string(), "I2".to_string())];
+        let text = write(&people, &links);
+        assert!(!text.contains("PEDI"), "{text}");
+    }
+
+    #[test]
+    fn mixed_relationship_types_flags_a_child_whose_parents_disagree() {
+        let links = vec![
+            ("I1".to_string(), "I3".to_string()),
+            ("I2".to_string(), "I3".to_string()),
+        ];
+        let relationship_types = vec![
+            ("I1".to_string(), "I3".to_string(), "Biological".to_string()),
+            ("I2".to_string(), "I3".to_string(), "Step".to_string()),
+        ];
+        let mismatched = mixed_relationship_types(&links, &relationship_types);
+        assert_eq!(mismatched, vec!["I3".to_string()]);
+
+        let agreeing = vec![
+            ("I1".to_string(), "I3".to_string(), "Step".to_string()),
+            ("I2".to_string(), "I3".to_string(), "Step".to_string()),
+        ];
+        assert!(mixed_relationship_types(&links, &agreeing).is_empty());
     }
 
     #[test]
