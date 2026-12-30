@@ -5280,6 +5280,13 @@ fn main() -> eframe::Result {
 mod tests {
     use super::*;
 
+    /// Canonicalize `path` the same way the app does before storing it, so
+    /// tests can compare against stored paths portably. On Windows this also
+    /// expands any 8.3 short name a CI runner's temp directory may use.
+    fn canon(path: &std::path::Path) -> std::path::PathBuf {
+        path.canonicalize().unwrap()
+    }
+
     fn test_fact(id: &str, kind: &str) -> echelon::Fact {
         echelon::Fact {
             id: id.to_owned(),
@@ -5700,13 +5707,20 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(app.recent_databases.len(), 4);
-        assert_eq!(app.recent_databases[0], dir.path().join("tree 4.ech"));
-        assert_eq!(app.recent_databases[3], dir.path().join("tree 1.ech"));
+        assert_eq!(
+            app.recent_databases[0],
+            canon(&dir.path().join("tree 4.ech"))
+        );
+        assert_eq!(
+            app.recent_databases[3],
+            canon(&dir.path().join("tree 1.ech"))
+        );
         let reopen = dir.path().join("tree 2.ech");
+        let reopen_canon = canon(&reopen);
         app.switch_database(&reopen, false).unwrap();
-        assert_eq!(app.recent_databases[0], reopen);
+        assert_eq!(app.recent_databases[0], reopen_canon);
         assert_eq!(app.recent_databases.len(), 4);
-        assert_eq!(load_last_database(&settings).unwrap(), Some(reopen));
+        assert_eq!(load_last_database(&settings).unwrap(), Some(reopen_canon));
         assert_eq!(
             load_recent_databases(&history).unwrap(),
             app.recent_databases
@@ -5941,9 +5955,9 @@ mod tests {
             .unwrap()
             .1;
         click(&ctx, &mut app, recent_button);
-        assert_eq!(app.database_path, recent.display().to_string());
+        assert_eq!(app.database_path, canon(&recent).display().to_string());
         assert_eq!(app.people[0].name, "Recent Person");
-        assert_eq!(app.recent_databases[0], recent);
+        assert_eq!(app.recent_databases[0], canon(&recent));
         assert!(app.pending_switch.is_none());
     }
 
