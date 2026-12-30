@@ -2,6 +2,10 @@
 
 A standalone Rust genealogy application. It does not use or modify RootsMagic data.
 
+GEDCOM import and export support a documented subset of GEDCOM 5.5.1. See the
+[supported-tag matrix](docs/gedcom-support.md) for the records Echelon preserves
+and the conditions that stop an export.
+
 Run on a desktop with Rust installed:
 
     cargo run --release
