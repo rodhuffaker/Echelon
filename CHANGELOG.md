@@ -10,6 +10,18 @@
   `fact_place` table creation is likewise idempotent.
 
 ### Added
+- A Relationship review view scans the whole tree for parent/child cycles,
+  impossible dates (death before birth, a child older than a parent, a
+  marriage outside either spouse's lifetime), duplicate same-date marriage
+  records, and contradictory links (a pair recorded as both spouses and
+  parent/child, or a child with more than two biological parents). It only
+  reports what it finds and links back to each person's profile; nothing is
+  changed automatically. Completes Milestone 3.
+- A profile's Family tab lists full, half, and step siblings: full and half
+  are based on shared parents, step on a parent's partnership with someone
+  who is not also a parent. Any relationship type other than Biological on a
+  shared-parent link is called out so the label never overclaims a blood
+  relation where the record does not support one.
 - Marriages carry a partnership type (Marriage, Civil union, Religious union,
   Informal, or Unknown), chosen when linking a spouse and editable afterward
   from the Spouses & marriage card; non-Marriage types show beside the link.

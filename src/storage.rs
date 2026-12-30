@@ -1443,6 +1443,27 @@ impl Store {
         .collect()
     }
 
+    /// Every parent/child link's type and date, without citations, for
+    /// sibling display and relationship validation across the whole tree.
+    pub fn load_relationships(&self) -> rusqlite::Result<Vec<Relationship>> {
+        let mut stmt = self.connection.prepare(
+            "SELECT parent_id, child_id, relationship_type, date, place, note
+             FROM parent_child ORDER BY parent_id, child_id",
+        )?;
+        stmt.query_map([], |row| {
+            Ok(Relationship {
+                parent: format!("I{}", row.get::<_, i64>(0)?),
+                child: format!("I{}", row.get::<_, i64>(1)?),
+                relationship_type: row.get(2)?,
+                date: row.get(3)?,
+                place: row.get(4)?,
+                note: row.get(5)?,
+                citations: Vec::new(),
+            })
+        })?
+        .collect()
+    }
+
     pub fn parents_of(&self, child: &str) -> rusqlite::Result<Vec<String>> {
         self.relative_ids(
             "SELECT parent_id FROM parent_child WHERE child_id = ?1 ORDER BY parent_id",

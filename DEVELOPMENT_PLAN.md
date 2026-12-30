@@ -14,12 +14,15 @@ genealogy workflows over adding dashboard panels without a complete data path.
 
 ## Where the project is now
 
-Echelon has people and alternate names, parent-child and spouse links, vital
-details, life events, sources, one source citation per event, searchable facts
-with multiple citations, per-person notes and research checklists, search,
-ancestor/descendant tree view, GEDCOM
+Echelon has people and alternate names, typed and dated parent-child links
+with citations, spouse links with a partnership type, vital details, life
+events, sources, one source citation per event, searchable facts with
+multiple citations, per-person notes and research checklists, search,
+ancestor/descendant tree view, a sibling display that distinguishes full,
+half, and step relationships, a relationship-review screen for cycles,
+impossible dates, duplicate marriages, and contradictory links, GEDCOM
 import/export, undo/redo, backups, themes, and SVG tree export. The latest
-test run passed 108 tests with 1 ignored.
+test run passed 132 tests with 1 ignored.
 
 The main limitations are structural: facts and citations are still relatively
 simple, dates and places are mostly free text, GEDCOM support is a focused
@@ -119,15 +122,17 @@ fact and enriched-source round-tripping remain scheduled for Milestone 5.
 - [x] Record relationship dates, places, notes, and citations.
 - [x] Support partnerships beyond a single spouse label, including civil,
       religious, informal, and unknown-status unions with dates and evidence.
-- [ ] Display half-siblings, step-relatives, multiple parents, and multiple
+- [x] Display half-siblings, step-relatives, multiple parents, and multiple
       partnerships without implying a biological relationship where none is
       recorded.
-- [ ] Add relationship validation and a review screen for cycles, impossible
+- [x] Add relationship validation and a review screen for cycles, impossible
       dates, duplicate links, and contradictory data. Warnings must not
       automatically rewrite a user's records.
 
 **Exit criteria:** profiles and trees show relationship type and uncertainty;
 users can correct links without deleting either person or losing citations.
+
+**Milestone 3 complete.**
 
 ### Milestone 4 — Research and media workflow
 
@@ -205,26 +210,29 @@ research and cite facts, produce a report, and upgrade without losing data.
 
 ## Immediate next work
 
-Milestones 1 and 2 are complete. Milestone 3 has started: parent-child links
-now carry a relationship type (Biological, Adoptive, Step, Foster, Guardian,
-or Other; schema v16), editable from the Family tab, where it displays next
-to the link except when it is the default Biological. Existing links upgrade
-to Biological automatically. GEDCOM import/export does not yet read or write
-this field (GEDCOM's PEDI tag is the natural fit for it); until that
-round-trip is built under Milestone 5, export stops whenever a non-Biological
-relationship type is present, the same guard already used for facts and
-enriched source metadata. Relationship date, place, and note (schema v17) and
-multiple source citations per relationship are also editable from the Family
-tab, mirroring the Facts tab's citation workflow; citations cascade-delete
-with their source or their relationship link. Marriages now carry a
-partnership type (Marriage, Civil union, Religious union, Informal, or
-Unknown; schema v18), editable from the Spouses & marriage card, where it
-displays next to the link. Existing marriages default to Marriage. GEDCOM
-export stops whenever a non-Marriage partnership type is present, the same
-guard pattern used for relationship types, facts, and enriched source
-metadata, until GEDCOM's spouse-record round-trip is built under Milestone 5.
-Remaining Milestone 3 items: display rules for half-siblings and multiple
-partnerships, and a relationship validation/review screen.
+Milestones 1, 2, and 3 are complete. Parent-child links carry a relationship
+type (Biological, Adoptive, Step, Foster, Guardian, or Other; schema v16)
+plus a date, place, note, and multiple source citations (schema v17),
+editable from the Family tab, where the type displays next to the link
+except when it is the default Biological. Marriages carry a partnership type
+(Marriage, Civil union, Religious union, Informal, or Unknown; schema v18),
+editable from the Spouses & marriage card. GEDCOM import/export does not yet
+read or write either field (GEDCOM's PEDI tag is the natural fit for
+relationship type), so export stops whenever a non-Biological relationship
+type or a non-Marriage partnership type is present, the same guard pattern
+used for facts and enriched source metadata, until that round-trip is built
+under Milestone 5. A profile's Family tab now also lists full, half, and
+step siblings (`src/family.rs`): full/half is based on shared parents, step
+on a parent's partnership with someone who is not also a parent; any
+relationship type other than Biological on a shared-parent link is called
+out so the label never overclaims blood relation. A new Relationship review
+screen (`src/validation.rs`) scans the whole tree for parent/child cycles,
+impossible dates (death before birth, a child older than a parent, a
+marriage outside either spouse's lifetime), duplicate same-date marriage
+records, and contradictory links (a pair recorded as both spouses and
+parent/child, or a child with more than two biological parents); it only
+reports what it finds; it never rewrites a record. Milestone 4 (research and
+media workflow) is next.
 
 ## Scope boundary
 

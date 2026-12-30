@@ -128,6 +128,7 @@ enum MainView {
     Profile,
     Tree,
     RecentEdits,
+    Review,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -603,6 +604,84 @@ impl EchelonApp {
             });
         if let Some((redo, through)) = request {
             self.change_history(redo, through);
+        }
+    }
+
+    fn draw_relationship_review(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        let Some(store) = self.store.as_ref() else {
+            ui.label("Open a database to review its relationships.");
+            return;
+        };
+        let relationships = store.load_relationships().unwrap_or_default();
+        let issues =
+            echelon::validation::check(&self.people, &self.links, &relationships, &self.marriages);
+        let mut navigate = None;
+        card_frame(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Relationship review");
+            ui.label(
+                egui::RichText::new(
+                    "Checks for cycles, impossible dates, duplicate marriage records, and \
+                     contradictory links. This only flags what it finds — nothing is changed \
+                     automatically; fix or dismiss each issue by hand from its profile.",
+                )
+                .color(pal.muted),
+            );
+        });
+        ui.add_space(12.0);
+        if issues.is_empty() {
+            card_frame(pal).show(ui, |ui| {
+                ui.label("No issues found.");
+            });
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("relationship_review_list")
+            .show(ui, |ui| {
+                for issue in &issues {
+                    egui::Frame::new()
+                        .fill(pal.card)
+                        .corner_radius(8)
+                        .inner_margin(16)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(match issue.kind {
+                                    echelon::validation::IssueKind::Cycle => "Cycle",
+                                    echelon::validation::IssueKind::ImpossibleDate => {
+                                        "Impossible date"
+                                    }
+                                    echelon::validation::IssueKind::DuplicateLink => {
+                                        "Duplicate link"
+                                    }
+                                    echelon::validation::IssueKind::Contradictory => {
+                                        "Contradictory data"
+                                    }
+                                })
+                                .strong()
+                                .color(pal.accent_deep),
+                            );
+                            ui.label(&issue.message);
+                            ui.horizontal_wrapped(|ui| {
+                                for id in &issue.people {
+                                    let name = self
+                                        .people
+                                        .iter()
+                                        .find(|p| &p.id == id)
+                                        .map(|p| p.name.as_str())
+                                        .unwrap_or(id.as_str());
+                                    if ui.link(name).clicked() {
+                                        navigate = Some(id.clone());
+                                    }
+                                }
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+            });
+        if let Some(id) = navigate {
+            self.select_person(id);
+            self.set_view(MainView::Profile);
         }
     }
 
@@ -2226,6 +2305,61 @@ impl EchelonApp {
                     }
                 }
             }
+        }
+        let siblings = echelon::family::siblings_of(&person.id, &self.links, &self.marriages);
+        if !siblings.is_empty() {
+            ui.add_space(14.0);
+            card_frame(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.heading("Siblings");
+                for sibling in &siblings {
+                    let Some(relative) = self.people.iter().find(|p| p.id == sibling.id) else {
+                        continue;
+                    };
+                    let label = match sibling.kind {
+                        echelon::family::SiblingKind::Full => "Full sibling",
+                        echelon::family::SiblingKind::Half => "Half-sibling",
+                        echelon::family::SiblingKind::Step => "Step-sibling",
+                    };
+                    let non_biological: Vec<&str> = sibling
+                        .shared_parents
+                        .iter()
+                        .filter(|parent_id| {
+                            let Some(store) = self.store.as_ref() else {
+                                return false;
+                            };
+                            store
+                                .relationship_type(parent_id, &person.id)
+                                .ok()
+                                .as_deref()
+                                != Some("Biological")
+                                || store
+                                    .relationship_type(parent_id, &sibling.id)
+                                    .ok()
+                                    .as_deref()
+                                    != Some("Biological")
+                        })
+                        .filter_map(|parent_id| {
+                            self.people
+                                .iter()
+                                .find(|p| &p.id == parent_id)
+                                .map(|p| p.name.as_str())
+                        })
+                        .collect();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.link(&relative.name).clicked() {
+                            navigate = Some(relative.id.clone());
+                        }
+                        ui.small(label);
+                        if !non_biological.is_empty() {
+                            ui.small(format!(
+                                "(via {} — not Biological on both sides)",
+                                non_biological.join(", ")
+                            ));
+                        }
+                    });
+                }
+            });
         }
         if let Some(id) = navigate {
             self.select_person(id);
@@ -4115,6 +4249,7 @@ impl EchelonApp {
                             MainView::Profile => "/ Family Tree / Person",
                             MainView::Tree => "/ Family Tree / Tree view",
                             MainView::RecentEdits => "/ Family Tree / Recent edits",
+                            MainView::Review => "/ Family Tree / Relationship review",
                         })
                         .color(pal.muted),
                     );
@@ -4383,6 +4518,7 @@ impl EchelonApp {
                         (MainView::Profile, "Profile"),
                         (MainView::Tree, "Tree view"),
                         (MainView::RecentEdits, "Recent edits"),
+                        (MainView::Review, "Relationship review"),
                     ] {
                         if ui.selectable_label(self.view == view, label).clicked() {
                             self.set_view(view);
@@ -4394,6 +4530,8 @@ impl EchelonApp {
                     self.draw_database_picker(ui);
                 } else if self.view == MainView::RecentEdits {
                     self.draw_recent_edits(ui, pal);
+                } else if self.view == MainView::Review {
+                    self.draw_relationship_review(ui, pal);
                 } else if self.view == MainView::Tree {
                     self.draw_tree_view(ui, pal);
                 } else {
@@ -6919,6 +7057,223 @@ mod tests {
         assert!(app.editing_partnership.is_none());
         let text = frame(&ctx, &mut app, vec![]);
         assert!(text.iter().any(|(label, _)| label == "Religious union"));
+    }
+
+    #[test]
+    fn family_tab_shows_full_half_and_step_siblings_without_overclaiming_biology() {
+        fn labels(shape: &egui::epaint::Shape, output: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => output.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        labels(shape, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn frame(ctx: &egui::Context, app: &mut EchelonApp) -> Vec<(String, egui::Pos2)> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 2200.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.draw_app(ui),
+            );
+            let mut text = Vec::new();
+            for shape in &output.shapes {
+                labels(&shape.shape, &mut text);
+            }
+            text
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("siblings-ui.ech"));
+        app.new_name = "Mom".into();
+        app.save_person();
+        let mom = app.selected_id.clone().unwrap();
+        app.new_name = "Dad".into();
+        app.save_person();
+        let dad = app.selected_id.clone().unwrap();
+        app.new_name = "Alex".into();
+        app.save_person();
+        let alex = app.selected_id.clone().unwrap();
+        app.new_name = "Full Sib".into();
+        app.save_person();
+        let full_sib = app.selected_id.clone().unwrap();
+        app.new_name = "Half Sib".into();
+        app.save_person();
+        let half_sib = app.selected_id.clone().unwrap();
+        app.new_name = "Step Dad".into();
+        app.save_person();
+        let step_dad = app.selected_id.clone().unwrap();
+        app.new_name = "Step Sib".into();
+        app.save_person();
+        let step_sib = app.selected_id.clone().unwrap();
+
+        let store = app.store.as_mut().unwrap();
+        store
+            .add_parent_with_type(&mom, &alex, "Biological")
+            .unwrap();
+        store.add_parent_with_type(&dad, &alex, "Adoptive").unwrap();
+        store
+            .add_parent_with_type(&mom, &full_sib, "Biological")
+            .unwrap();
+        store
+            .add_parent_with_type(&dad, &full_sib, "Biological")
+            .unwrap();
+        store
+            .add_parent_with_type(&dad, &half_sib, "Biological")
+            .unwrap();
+        store.link_spouses(&mom, &step_dad, None, None).unwrap();
+        store
+            .add_parent_with_type(&step_dad, &step_sib, "Biological")
+            .unwrap();
+        app.links = store.all_links().unwrap();
+        app.marriages = store.load_marriages().unwrap();
+
+        app.selected_id = Some(alex.clone());
+        app.profile_tab = ProfileTab::Family;
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Palette::default_theme());
+        let text = frame(&ctx, &mut app);
+
+        assert!(text.iter().any(|(label, _)| label == "Full sibling"));
+        assert!(text.iter().any(|(label, _)| label == "Half-sibling"));
+        assert!(text.iter().any(|(label, _)| label == "Step-sibling"));
+        assert!(
+            text.iter()
+                .any(|(label, _)| label.contains("not Biological on both sides"))
+        );
+        assert!(text.iter().any(|(label, _)| label == "Full Sib"));
+        assert!(text.iter().any(|(label, _)| label == "Half Sib"));
+        assert!(text.iter().any(|(label, _)| label == "Step Sib"));
+    }
+
+    #[test]
+    fn relationship_review_flags_a_cycle_from_import_and_links_back_to_the_profile() {
+        fn labels(shape: &egui::epaint::Shape, output: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => output.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        labels(shape, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn frame(ctx: &egui::Context, app: &mut EchelonApp) -> Vec<(String, egui::Pos2)> {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.draw_app(ui),
+            );
+            let mut text = Vec::new();
+            for shape in &output.shapes {
+                labels(&shape.shape, &mut text);
+            }
+            text
+        }
+        fn click(ctx: &egui::Context, app: &mut EchelonApp, pos: egui::Pos2) {
+            for pressed in [true, false] {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1440.0, 900.0),
+                        )),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ui| app.draw_app(ui),
+                );
+                let _ = output;
+            }
+        }
+        fn find(text: &[(String, egui::Pos2)], label: &str) -> egui::Pos2 {
+            text.iter()
+                .find(|(found, _)| found == label)
+                .unwrap_or_else(|| panic!("label {label:?} not found in {text:?}"))
+                .1
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("review-ui.ech"));
+        app.new_name = "Solo".into();
+        app.save_person();
+
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, Palette::default_theme());
+        let text = frame(&ctx, &mut app);
+        click(&ctx, &mut app, find(&text, "Relationship review"));
+        assert_eq!(app.view, MainView::Review);
+        let text = frame(&ctx, &mut app);
+        assert!(text.iter().any(|(label, _)| label == "No issues found."));
+
+        // A GEDCOM import bypasses the normal cycle guard (it inserts links
+        // directly), so this is the realistic way a cycle enters a database.
+        let tree = echelon::gedcom::GedcomTree {
+            people: vec![
+                echelon::gedcom::GedcomPerson {
+                    xref: "@I1@".into(),
+                    name: "Alex".into(),
+                    ..Default::default()
+                },
+                echelon::gedcom::GedcomPerson {
+                    xref: "@I2@".into(),
+                    name: "Blair".into(),
+                    ..Default::default()
+                },
+            ],
+            links: vec![
+                ("@I1@".into(), "@I2@".into()),
+                ("@I2@".into(), "@I1@".into()),
+            ],
+            ..Default::default()
+        };
+        app.store.as_mut().unwrap().import_gedcom(&tree).unwrap();
+        app.people = app.store.as_ref().unwrap().load_people().unwrap();
+        app.links = app.store.as_ref().unwrap().all_links().unwrap();
+
+        let text = frame(&ctx, &mut app);
+        assert!(text.iter().any(|(label, _)| label == "Cycle"));
+        assert!(
+            text.iter()
+                .any(|(label, _)| label.contains("parent/child cycle"))
+        );
+        click(&ctx, &mut app, find(&text, "Alex"));
+        assert_eq!(app.view, MainView::Profile);
+        let alex = app
+            .people
+            .iter()
+            .find(|p| p.name == "Alex")
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(app.selected_id, Some(alex));
     }
 
     #[test]
