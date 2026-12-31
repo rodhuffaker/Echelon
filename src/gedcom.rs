@@ -1,7 +1,13 @@
-//! Minimal GEDCOM 5.5.1 reader: enough to import people and parent/child
-//! links, life events, and sources into an Echelon database. This is not a full
-//! GEDCOM implementation; unsupported top-level records are retained as opaque
-//! text, while unknown subordinate tags on supported records are not retained.
+//! Minimal GEDCOM reader, covering a practical subset of both 5.5.1 and
+//! 7.0: enough to import people and parent/child links, life events, and
+//! sources into an Echelon database. Reading does not branch on the file's
+//! declared GEDCOM version — the tags this module understands are the same
+//! across 5.5.1 and 7.0 — except for shared notes, where 7.0 renames the
+//! 5.5.1 `NOTE` record to `SNOTE`; both are resolved the same way (see
+//! `collect_shared_notes`). This is not a full GEDCOM implementation;
+//! unsupported top-level records are retained as opaque text, while unknown
+//! subordinate tags on supported records are not retained. Writing always
+//! produces GEDCOM 5.5.1.
 
 /// A person parsed from an INDI record, keyed by its GEDCOM cross-reference id.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -228,8 +234,74 @@ const KNOWN_FACT_TAGS: [(&str, &str); 13] = [
     ("SSN", "Social security number"),
 ];
 
+/// Collects every top-level NOTE or SNOTE record (GEDCOM 5.5.1 allows a
+/// shared, pointer-referenced NOTE record; GEDCOM 7.0 renames that record
+/// SNOTE and makes it the only form a shared note takes) into an
+/// xref-to-text map, joining CONC/CONT continuation lines the way GEDCOM
+/// expects. A separate pass is needed because a record earlier in the file
+/// can point at a NOTE/SNOTE record defined later on.
+fn collect_shared_notes(text: &str) -> std::collections::HashMap<String, String> {
+    let mut notes = std::collections::HashMap::new();
+    let mut current: Option<(String, String)> = None;
+    for raw in text.lines() {
+        let Some(line) = parse_line(raw) else {
+            continue;
+        };
+        if line.level == 0 {
+            if let Some((xref, text)) = current.take() {
+                notes.insert(xref, text);
+            }
+            if (line.tag == "NOTE" || line.tag == "SNOTE")
+                && let Some(xref) = line.xref
+            {
+                current = Some((xref.to_owned(), line.value.unwrap_or_default().to_owned()));
+            }
+            continue;
+        }
+        let Some((_, text)) = current.as_mut() else {
+            continue;
+        };
+        match (line.level, line.tag) {
+            (1, "CONT") => {
+                text.push('\n');
+                text.push_str(line.value.unwrap_or_default());
+            }
+            (1, "CONC") => text.push_str(line.value.unwrap_or_default()),
+            _ => {}
+        }
+    }
+    if let Some((xref, text)) = current.take() {
+        notes.insert(xref, text);
+    }
+    notes
+}
+
+/// Resolves a NOTE value that may be a lone `@xref@` pointer into a shared
+/// NOTE/SNOTE record collected by `collect_shared_notes`. Falls back to the
+/// raw value (inline text, the common case) when it isn't such a pointer, or
+/// when the pointer doesn't resolve, so a reference to a malformed or
+/// missing shared note never silently loses text.
+fn resolve_note_value(
+    value: Option<&str>,
+    shared_notes: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let value = value?;
+    let trimmed = value.trim();
+    if trimmed.len() > 2 && trimmed.starts_with('@') && trimmed.ends_with('@') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if !inner.is_empty()
+            && !inner.contains('@')
+            && let Some(text) = shared_notes.get(inner)
+        {
+            return Some(text.clone());
+        }
+    }
+    Some(value.to_owned())
+}
+
 /// Parse GEDCOM text into a tree of people and links.
 pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
+    let shared_notes = collect_shared_notes(text);
     let mut people: Vec<GedcomPerson> = Vec::new();
     let mut links: Vec<(String, String)> = Vec::new();
     let mut marriages = Vec::new();
@@ -365,7 +437,11 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                 }
                 (1, "NOTE") => {
                     event = Event::None;
-                    if let Some(value) = line.value.map(str::trim).filter(|v| !v.is_empty()) {
+                    if let Some(value) = resolve_note_value(line.value, &shared_notes)
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                    {
                         person.notes = Some(match person.notes.take() {
                             Some(existing) => format!("{existing}\n\n{value}"),
                             None => value.to_owned(),
@@ -430,7 +506,7 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                 },
                 (2, "NOTE") => {
                     if let Event::Fact(index) = event {
-                        facts[index].note = line.value.map(str::to_owned);
+                        facts[index].note = resolve_note_value(line.value, &shared_notes);
                     }
                 }
                 (2, "_STATUS") => {
@@ -658,7 +734,7 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                         .or_else(|| line.value.map(|v| v.trim_matches('@').to_owned()))
                 }
                 (1, "NOTE") if sources[index].detail.is_none() => {
-                    sources[index].detail = line.value.map(str::to_owned)
+                    sources[index].detail = resolve_note_value(line.value, &shared_notes)
                 }
                 _ => {}
             }
@@ -667,7 +743,9 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                 (1, "NAME") => repositories[index].name = line.value.unwrap_or_default().to_owned(),
                 (1, "WWW") => repositories[index].url = line.value.map(str::to_owned),
                 (1, "PHON") => repositories[index].contact = line.value.map(str::to_owned),
-                (1, "NOTE") => repositories[index].notes = line.value.map(str::to_owned),
+                (1, "NOTE") => {
+                    repositories[index].notes = resolve_note_value(line.value, &shared_notes)
+                }
                 (1, "ADDR") | (2, "CONT") => {
                     let value = line.value.unwrap_or_default();
                     repositories[index].address = Some(match repositories[index].address.take() {
@@ -724,7 +802,9 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
                         .map(str::to_owned)
                         .or_else(|| line.value.map(|v| v.trim_matches('@').to_owned()))
                 }
-                (1, "_NOTE") | (1, "NOTE") => media[index].notes = line.value.map(str::to_owned),
+                (1, "_NOTE") | (1, "NOTE") => {
+                    media[index].notes = resolve_note_value(line.value, &shared_notes)
+                }
                 _ => {}
             }
         }
@@ -755,8 +835,8 @@ pub fn parse(text: &str) -> Result<GedcomTree, GedcomError> {
 }
 
 fn opaque_records(text: &str) -> Vec<String> {
-    const SUPPORTED: [&str; 8] = [
-        "HEAD", "INDI", "FAM", "SOUR", "REPO", "OBJE", "_COLL", "TRLR",
+    const SUPPORTED: [&str; 10] = [
+        "HEAD", "INDI", "FAM", "SOUR", "REPO", "OBJE", "_COLL", "NOTE", "SNOTE", "TRLR",
     ];
     let mut records = Vec::new();
     let mut current = Vec::<String>::new();
@@ -1962,6 +2042,53 @@ mod tests {
         assert_eq!(
             tree.people[0].notes.as_deref(),
             Some("Served in the war. Moved to Leeds in 1950.")
+        );
+    }
+
+    #[test]
+    fn person_note_resolves_a_pointer_to_a_shared_note_record() {
+        // GEDCOM 5.5.1 allows a shared NOTE record referenced by pointer;
+        // GEDCOM 7.0 renames it SNOTE and makes this the only form. Both are
+        // tested here since our reader treats them the same way.
+        for tag in ["NOTE", "SNOTE"] {
+            let text = format!(
+                "0 HEAD\n0 @I1@ INDI\n1 NAME John /Smith/\n1 NOTE @N1@\n0 @N1@ {tag} First line.\n1 CONT Second line.\n0 TRLR\n"
+            );
+            let tree = parse(&text).unwrap();
+            assert_eq!(
+                tree.people[0].notes.as_deref(),
+                Some("First line.\nSecond line."),
+                "tag = {tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn person_note_pointer_falls_back_to_raw_text_when_unresolved() {
+        let text = "0 HEAD\n0 @I1@ INDI\n1 NAME John /Smith/\n1 NOTE @N404@\n0 TRLR\n";
+        let tree = parse(text).unwrap();
+        // The shared note was never defined; keep the raw pointer text
+        // rather than silently losing it.
+        assert_eq!(tree.people[0].notes.as_deref(), Some("@N404@"));
+    }
+
+    #[test]
+    fn note_pointer_forward_reference_before_the_note_record_still_resolves() {
+        // The NOTE/SNOTE record can appear anywhere in the file relative to
+        // what references it; our reader must not assume file order.
+        let text = "0 HEAD\n0 @N1@ SNOTE Shared text.\n0 @I1@ INDI\n1 NAME John /Smith/\n1 NOTE @N1@\n0 TRLR\n";
+        let tree = parse(text).unwrap();
+        assert_eq!(tree.people[0].notes.as_deref(), Some("Shared text."));
+    }
+
+    #[test]
+    fn fact_note_also_resolves_a_shared_note_pointer() {
+        let text = "0 HEAD\n0 @I1@ INDI\n1 NAME John /Smith/\n1 OCCU Farmer\n2 NOTE @N1@\n0 @N1@ SNOTE Family trade for generations.\n0 TRLR\n";
+        let tree = parse(text).unwrap();
+        assert_eq!(tree.facts.len(), 1);
+        assert_eq!(
+            tree.facts[0].note.as_deref(),
+            Some("Family trade for generations.")
         );
     }
 

@@ -8,6 +8,21 @@
   generation, with events, facts, and cited source titles. The Sources tab
   can export a standalone source list covering every source in the database
   and any linked repository or collection, independent of any one person.
+- Printable reports (family group sheet, ancestor report, descendant report,
+  source list) now offer a Letter or A4 page size for printing or saving as
+  PDF, and the three person-focused reports share an "Exclude people
+  without a recorded death date" privacy option that omits anyone so
+  excluded, treating them as possibly living.
+- Tree view's **Export PNG…** saves any chart mode (ancestor, descendant,
+  hourglass, fan, or family group) as a bitmap image alongside the existing
+  SVG export.
+
+### Fixed
+- GEDCOM import now resolves a shared note referenced by pointer (GEDCOM
+  5.5.1's pointer-style `NOTE` record, and GEDCOM 7.0's renamed `SNOTE`)
+  instead of importing the literal `@xref@` pointer text as the note. This
+  also makes reading a GEDCOM 7.0 file practical: the tag structure Echelon
+  understands didn't otherwise change between 5.5.1 and 7.0.
 
 ## [0.2.0] - 2026-12-30
 

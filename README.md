@@ -2,9 +2,10 @@
 
 A standalone Rust genealogy application for desktop.
 
-GEDCOM import and export support a documented subset of GEDCOM 5.5.1. See the
-[supported-tag matrix](docs/gedcom-support.md) for the records Echelon
-preserves and the conditions that stop an export.
+GEDCOM import and export support a documented subset of GEDCOM 5.5.1, and
+import also reads GEDCOM 7.0 files (export always writes 5.5.1, which every
+7.0 reader can still open). See the [supported-tag matrix](docs/gedcom-support.md)
+for the records Echelon preserves and the conditions that stop an export.
 
 ## Getting started
 
@@ -96,8 +97,8 @@ charts, with up to four generations, compact lifespans, clickable nodes
 that re-center the chart, labels for non-biological parent links, and
 shared ancestors shown once.
 
-- **Export SVG…** saves the selected person's ancestor and descendant
-  chart as a scalable, theme-matched SVG image.
+- **Export SVG…** saves the selected person's current chart as a scalable,
+  theme-matched SVG image; **Export PNG…** saves the same chart as a bitmap.
 - From a person's Overview, **Export family group sheet…** saves a
   print-ready HTML report of the person, immediate family, events, facts,
   and cited source titles.
@@ -107,6 +108,11 @@ shared ancestors shown once.
 - The Sources tab's **Export source list…** saves a standalone HTML list of
   every source in the database with its metadata and any linked repository
   or collection.
+- Every HTML report offers a Letter or A4 page size, and the three
+  person-focused reports share an "Exclude people without a recorded death
+  date" privacy option that omits anyone so excluded (treated as possibly
+  living) by name, date, place, event, and fact — the report's own focus
+  person is always shown in full.
 - Open any of these HTML files in a browser to print them or save as PDF.
 
 ### GEDCOM import and export

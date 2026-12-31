@@ -186,6 +186,26 @@ record what it proves, and mark the question resolved with a traceable history.
 - [x] Add export privacy controls for people without recorded death dates and
       private notes/research text; filtered exports omit linked details and
       opaque GEDCOM records that cannot be inspected safely.
+- [ ] Read GEDCOM 7.0 files alongside 5.5.1, and other common genealogy
+      database formats (Gramps XML, RootsMagic SQLite); detect PAF files and
+      guide the user to convert them via GEDCOM export rather than parsing
+      an undocumented, discontinued binary format. GEDCOM reading is now
+      version-agnostic rather than gated on the declared `GEDC`/`VERS`: the
+      tag structure this module understands is the same across 5.5.1 and
+      7.0, and the one real structural difference — 7.0 renaming the
+      5.5.1 shared, pointer-referenced `NOTE` record to `SNOTE` — is now
+      resolved the same way for both, joining the shared record's own
+      `CONT`/`CONC` lines, with the raw pointer text kept as a fallback if
+      it doesn't resolve rather than silently losing it. Gramps, RootsMagic,
+      and PAF are not yet started. Export still always writes 5.5.1.
+- [ ] Add a selective import workflow: preview and choose specific people
+      (or a person plus their immediate family — spouse, children, parents)
+      to import instead of the whole file, and recognize records that
+      already match an existing person so they aren't re-imported as
+      duplicates. "Import everything" stays the fast, one-click default;
+      narrowing to a subset is an option, not a requirement. This should
+      cover every import source (GEDCOM today; Gramps and RootsMagic once
+      built), not just GEDCOM.
 
 **Exit criteria:** representative GEDCOM fixtures round-trip with no silent
 loss; import and merge show their effects before commit and can be undone or
@@ -214,8 +234,17 @@ restored.
       titles; the source list is a standalone, person-independent table of
       every source with its metadata and any linked repository or collection.
       All three export as print-ready HTML alongside the family group sheet.
-- [ ] Add print-ready PDF and image exports with page sizing, privacy options,
-      and readable citations.
+- [x] Add print-ready PDF and image exports with page sizing, privacy options,
+      and readable citations. Every HTML report now carries an `@page` rule
+      for a chosen Letter or A4 page size, so a browser's Print/Save as PDF
+      command paginates correctly; the family group sheet, ancestor report,
+      and descendant report share an "Exclude people without a recorded
+      death date" privacy option that treats anyone so excluded as possibly
+      living and omits their name, dates, places, events, and facts from
+      the report (the report's own focus person is always shown in full).
+      Tree view's **Export PNG…** rasterizes any chart mode (via `resvg`) to
+      a bitmap alongside the existing SVG export, for pasting into documents
+      that don't take vector images.
 
 **Exit criteria:** reports and charts include source citations, expose
 uncertainty, and can be exported without changing the database.
