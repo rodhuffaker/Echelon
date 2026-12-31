@@ -1042,6 +1042,27 @@ impl Store {
     /// number of people imported. People with no usable name are stored as
     /// "Unknown"; self-links and duplicate links are skipped.
     pub fn import_gedcom(&mut self, tree: &crate::gedcom::GedcomTree) -> rusqlite::Result<usize> {
+        self.import_gedcom_filtered(tree, None)
+    }
+
+    /// Import only the people in `tree` whose GEDCOM xref is in `keep`,
+    /// along with every relationship, partnership, event, fact, and media
+    /// link that resolves against that subset; a record that refers to an
+    /// excluded person is skipped the same way one that refers to an
+    /// unresolvable xref already is. Returns the number of people imported.
+    pub fn import_gedcom_selected(
+        &mut self,
+        tree: &crate::gedcom::GedcomTree,
+        keep: &std::collections::HashSet<String>,
+    ) -> rusqlite::Result<usize> {
+        self.import_gedcom_filtered(tree, Some(keep))
+    }
+
+    fn import_gedcom_filtered(
+        &mut self,
+        tree: &crate::gedcom::GedcomTree,
+        keep: Option<&std::collections::HashSet<String>>,
+    ) -> rusqlite::Result<usize> {
         self.edit("Import GEDCOM", |store| {
         let tx = store.connection.savepoint()?;
         let mut id_of: std::collections::HashMap<&str, i64> =
@@ -1053,6 +1074,11 @@ impl Store {
         let mut collection_id_of: std::collections::HashMap<&str, i64> =
             std::collections::HashMap::with_capacity(tree.collections.len());
         for person in &tree.people {
+            if let Some(keep) = keep {
+                if !keep.contains(&person.xref) {
+                    continue;
+                }
+            }
             let name = person.name.trim();
             let name = if name.is_empty() { "Unknown" } else { name };
             tx.execute(
@@ -1254,7 +1280,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(tree.people.len())
+        Ok(id_of.len())
 
         })
     }

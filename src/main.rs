@@ -126,6 +126,9 @@ struct EchelonApp {
     pending_import: Option<std::path::PathBuf>,
     pending_import_tree: Option<echelon::gedcom::GedcomTree>,
     pending_import_preview: Option<GedcomImportPreview>,
+    /// Which incoming people (by GEDCOM xref) to write for the pending
+    /// import; defaults to everyone except flagged duplicate candidates.
+    import_selection: std::collections::HashMap<String, bool>,
     merge_keep: Option<String>,
     merge_duplicate: Option<String>,
     pending_person_merge: Option<(String, String)>,
@@ -250,6 +253,10 @@ struct GedcomImportPreview {
     opaque_records: usize,
     duplicate_candidates: Vec<String>,
     conflicts: Vec<String>,
+    /// GEDCOM xrefs of incoming people that matched an existing person by
+    /// name (or an earlier person in the same file); used to default these
+    /// people to unselected in the import picker.
+    duplicate_xrefs: std::collections::HashSet<String>,
 }
 
 fn import_name_key(name: &str) -> String {
@@ -257,6 +264,27 @@ fn import_name_key(name: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// The xrefs of `xref`'s parents, children, and spouses in `tree` (one
+/// relationship hop), for the import picker's "add family" shortcut.
+fn immediate_family_xrefs(tree: &echelon::gedcom::GedcomTree, xref: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (parent, child) in &tree.links {
+        if child == xref {
+            found.push(parent.clone());
+        } else if parent == xref {
+            found.push(child.clone());
+        }
+    }
+    for marriage in &tree.marriages {
+        if marriage.first == xref {
+            found.push(marriage.second.clone());
+        } else if marriage.second == xref {
+            found.push(marriage.first.clone());
+        }
+    }
+    found
 }
 
 fn gedcom_import_preview(
@@ -294,6 +322,7 @@ fn gedcom_import_preview(
                 "{} ↔ {} ({})",
                 person.name, current.name, current.id
             ));
+            preview.duplicate_xrefs.insert(person.xref.clone());
             let fields = [
                 (
                     "birth date",
@@ -641,6 +670,7 @@ impl EchelonApp {
             pending_import: None,
             pending_import_tree: None,
             pending_import_preview: None,
+            import_selection: std::collections::HashMap::new(),
             merge_keep: None,
             merge_duplicate: None,
             pending_person_merge: None,
@@ -2323,7 +2353,18 @@ impl EchelonApp {
             });
         match result {
             Ok(tree) => {
-                self.pending_import_preview = Some(gedcom_import_preview(&tree, &self.people));
+                let preview = gedcom_import_preview(&tree, &self.people);
+                self.import_selection = tree
+                    .people
+                    .iter()
+                    .map(|person| {
+                        (
+                            person.xref.clone(),
+                            !preview.duplicate_xrefs.contains(&person.xref),
+                        )
+                    })
+                    .collect();
+                self.pending_import_preview = Some(preview);
                 self.pending_import_tree = Some(tree);
                 self.pending_import = Some(path.to_path_buf());
             }
@@ -2337,12 +2378,19 @@ impl EchelonApp {
         tree: &echelon::gedcom::GedcomTree,
     ) -> Result<(), String> {
         self.invalidate_views();
+        let keep: std::collections::HashSet<String> = tree
+            .people
+            .iter()
+            .map(|person| person.xref.clone())
+            .filter(|xref| self.import_selection.get(xref).copied().unwrap_or(true))
+            .collect();
+        let skipped = tree.people.len() - keep.len();
         let Some(store) = self.store.as_mut() else {
             return Err("No database is open to import into.".into());
         };
         let opaque_record_count = tree.opaque_records.len();
         let count = store
-            .import_gedcom(&tree)
+            .import_gedcom_selected(tree, &keep)
             .map_err(|error| format!("Import failed (nothing changed): {error}"))?;
         self.people = store
             .load_people()
@@ -2358,13 +2406,19 @@ impl EchelonApp {
         self.selected_id = None;
         self.selected_parent = None;
         self.editing_id = None;
+        let skipped_note = if skipped > 0 {
+            format!(" Skipped {skipped} unselected person/people from the file.")
+        } else {
+            String::new()
+        };
         self.notice = format!(
-            "Imported {count} people from {}. Database now holds {} people. Preserved {opaque_record_count} unsupported top-level record(s) for re-export. Unrecognized subordinate tags in supported records are not retained; links from preserved records to imported records may need review because Echelon assigns new IDs.",
+            "Imported {count} people from {}. Database now holds {} people.{skipped_note} Preserved {opaque_record_count} unsupported top-level record(s) for re-export. Unrecognized subordinate tags in supported records are not retained; links from preserved records to imported records may need review because Echelon assigns new IDs.",
             path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             self.people.len()
         );
+        self.import_selection.clear();
         Ok(())
     }
 
@@ -6650,6 +6704,7 @@ impl EchelonApp {
             self.pending_import = None;
             self.pending_import_tree = None;
             self.pending_import_preview = None;
+            self.import_selection.clear();
             self.picker_task = None;
         }
         self.view = view;
@@ -6661,6 +6716,7 @@ impl EchelonApp {
         self.pending_import = None;
         self.pending_import_tree = None;
         self.pending_import_preview = None;
+        self.import_selection.clear();
         self.picker_location = self.picker_dir.display().to_string();
         self.picker_location_error = None;
     }
@@ -6856,6 +6912,69 @@ impl EchelonApp {
                                 .small()
                                 .color(pal.muted),
                             );
+                            if let Some(tree) = &self.pending_import_tree {
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label("Choose who to import:");
+                                    if ui.button("Select all").clicked() {
+                                        for selected in self.import_selection.values_mut() {
+                                            *selected = true;
+                                        }
+                                    }
+                                    if ui.button("Select none").clicked() {
+                                        for selected in self.import_selection.values_mut() {
+                                            *selected = false;
+                                        }
+                                    }
+                                    if ui.button("Select non-duplicates").clicked() {
+                                        for person in &tree.people {
+                                            self.import_selection.insert(
+                                                person.xref.clone(),
+                                                !preview.duplicate_xrefs.contains(&person.xref),
+                                            );
+                                        }
+                                    }
+                                });
+                                egui::ScrollArea::vertical()
+                                    .max_height(220.0)
+                                    .id_salt("gedcom_import_people")
+                                    .show(ui, |ui| {
+                                        for person in &tree.people {
+                                            ui.horizontal(|ui| {
+                                                let selected = self
+                                                    .import_selection
+                                                    .entry(person.xref.clone())
+                                                    .or_insert(true);
+                                                ui.checkbox(selected, &person.name);
+                                                if preview.duplicate_xrefs.contains(&person.xref)
+                                                {
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            "possible duplicate",
+                                                        )
+                                                        .small()
+                                                        .color(pal.muted),
+                                                    );
+                                                }
+                                                if ui.small_button("+ family").clicked() {
+                                                    for xref in immediate_family_xrefs(
+                                                        tree,
+                                                        &person.xref,
+                                                    ) {
+                                                        self.import_selection
+                                                            .insert(xref, true);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+                                let selected_count =
+                                    self.import_selection.values().filter(|v| **v).count();
+                                ui.label(format!(
+                                    "{selected_count} of {} people selected for import.",
+                                    tree.people.len()
+                                ));
+                            }
                         }
                         ui.horizontal(|ui| {
                             if ui.button("Confirm import").clicked() {
@@ -6865,6 +6984,7 @@ impl EchelonApp {
                                 self.pending_import = None;
                                 self.pending_import_tree = None;
                                 self.pending_import_preview = None;
+                                self.import_selection.clear();
                             }
                         });
                         return;
@@ -11798,12 +11918,101 @@ mod tests {
             2
         );
         let tree = reopened.pending_import_tree.take().unwrap();
+        // Both people are flagged as duplicates of themselves and so are
+        // deselected by default; select everyone, as "Select all" would, to
+        // deliberately re-import them and recreate the marriage.
+        for selected in reopened.import_selection.values_mut() {
+            *selected = true;
+        }
         reopened.import_gedcom_tree(&exported, &tree).unwrap();
         assert_eq!(reopened.marriages.len(), 1);
         reopened
             .switch_database(&dir.path().join("other.ech"), true)
             .unwrap();
         assert!(reopened.marriages.is_empty());
+    }
+
+    #[test]
+    fn gui_import_defaults_to_skipping_duplicates_and_can_narrow_to_one_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = EchelonApp::open(&dir.path().join("selective.ech"));
+        app.new_name = "Existing Person".into();
+        app.save_person();
+
+        let ged_path = dir.path().join("incoming.ged");
+        std::fs::write(
+            &ged_path,
+            "0 HEAD\n\
+             0 @I1@ INDI\n1 NAME Existing /Person/\n\
+             0 @I2@ INDI\n1 NAME New Solo Person\n\
+             0 @I3@ INDI\n1 NAME Family Parent\n\
+             0 @I4@ INDI\n1 NAME Family Child\n\
+             0 @F1@ FAM\n1 HUSB @I3@\n1 CHIL @I4@\n\
+             0 TRLR\n",
+        )
+        .unwrap();
+
+        app.stage_gedcom_import(&ged_path);
+        let preview = app.pending_import_preview.as_ref().unwrap();
+        assert_eq!(preview.duplicate_candidates.len(), 1);
+        // The duplicate defaults to unselected; everyone else defaults in.
+        let tree = app.pending_import_tree.take().unwrap();
+        let existing_xref = tree
+            .people
+            .iter()
+            .find(|p| p.name == "Existing Person")
+            .unwrap()
+            .xref
+            .clone();
+        assert_eq!(app.import_selection.get(&existing_xref), Some(&false));
+        let solo_xref = tree
+            .people
+            .iter()
+            .find(|p| p.name == "New Solo Person")
+            .unwrap()
+            .xref
+            .clone();
+        assert_eq!(app.import_selection.get(&solo_xref), Some(&true));
+
+        app.import_gedcom_tree(&ged_path, &tree).unwrap();
+        assert_eq!(
+            app.people
+                .iter()
+                .filter(|p| p.name == "Existing Person")
+                .count(),
+            1,
+            "the duplicate should not have been re-imported"
+        );
+        assert!(app.people.iter().any(|p| p.name == "New Solo Person"));
+        assert!(app.people.iter().any(|p| p.name == "Family Parent"));
+        assert!(app.people.iter().any(|p| p.name == "Family Child"));
+
+        // Narrowing to just one person (plus their family via the "+
+        // family" shortcut's underlying helper) excludes everyone else.
+        app.stage_gedcom_import(&ged_path);
+        let tree = app.pending_import_tree.take().unwrap();
+        for selected in app.import_selection.values_mut() {
+            *selected = false;
+        }
+        let family_parent_xref = tree
+            .people
+            .iter()
+            .find(|p| p.name == "Family Parent")
+            .unwrap()
+            .xref
+            .clone();
+        app.import_selection
+            .insert(family_parent_xref.clone(), true);
+        for xref in immediate_family_xrefs(&tree, &family_parent_xref) {
+            app.import_selection.insert(xref, true);
+        }
+        let before = app.people.len();
+        app.import_gedcom_tree(&ged_path, &tree).unwrap();
+        // Family Parent and Family Child were already imported above, so
+        // re-selecting just them adds two more (plain, duplicate-unaware)
+        // rows; nobody else (the two untouched duplicates/solo person) is
+        // added again.
+        assert_eq!(app.people.len(), before + 2);
     }
 
     #[test]

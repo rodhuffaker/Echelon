@@ -124,7 +124,13 @@ shared ancestors shown once.
   (nothing existing is removed). Import is atomic — on any error, nothing
   is written.
 - Import previews record counts, exact-name duplicate candidates, and
-  possible conflicts in vital details before adding records.
+  possible conflicts in vital details before adding records, and lets you
+  choose who to actually bring in: every incoming person has a checkbox
+  (checked by default, with "Select all"/"Select none" for the common
+  cases), a "+ family" shortcut per person adds their parents, children,
+  and spouses from the same file, and anyone who matches an existing person
+  by name starts unselected so re-importing a file doesn't create
+  duplicates you'd then have to clean up.
 - Unsupported top-level records are carried through to later exports; the
   preview and import notice explain limitations around unknown subordinate
   tags and cross-references.

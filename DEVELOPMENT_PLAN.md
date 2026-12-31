@@ -198,14 +198,15 @@ record what it proves, and mark the question resolved with a traceable history.
       `CONT`/`CONC` lines, with the raw pointer text kept as a fallback if
       it doesn't resolve rather than silently losing it. Gramps, RootsMagic,
       and PAF are not yet started. Export still always writes 5.5.1.
-- [ ] Add a selective import workflow: preview and choose specific people
-      (or a person plus their immediate family — spouse, children, parents)
-      to import instead of the whole file, and recognize records that
-      already match an existing person so they aren't re-imported as
-      duplicates. "Import everything" stays the fast, one-click default;
-      narrowing to a subset is an option, not a requirement. This should
-      cover every import source (GEDCOM today; Gramps and RootsMagic once
-      built), not just GEDCOM.
+- [x] Add a selective import workflow for GEDCOM: the import picker lists
+      every incoming person with a checkbox (checked by default), a
+      "+ family" shortcut per person pulls in their parents, children, and
+      spouses from the same file, and anyone who matches an existing person
+      by name defaults to unselected so re-importing a file doesn't quietly
+      create duplicates. "Select all" and "Select none" keep "import
+      everything" a one-click default while still making narrowing easy.
+      Gramps and RootsMagic will need to feed into this same picker once
+      built, rather than each growing their own.
 
 **Exit criteria:** representative GEDCOM fixtures round-trip with no silent
 loss; import and merge show their effects before commit and can be undone or

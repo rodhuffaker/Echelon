@@ -16,6 +16,13 @@
 - Tree view's **Export PNG…** saves any chart mode (ancestor, descendant,
   hourglass, fan, or family group) as a bitmap image alongside the existing
   SVG export.
+- GEDCOM import now lets you choose who to bring in instead of always
+  importing everyone in the file: every incoming person gets a checkbox
+  (defaulting on), a "+ family" shortcut selects their parents, children,
+  and spouses from the same file in one click, and anyone who matches an
+  existing person by name defaults to unselected so re-importing a file
+  doesn't quietly create duplicates. "Select all" and "Select none" cover
+  the common cases in one click.
 
 ### Fixed
 - GEDCOM import now resolves a shared note referenced by pointer (GEDCOM

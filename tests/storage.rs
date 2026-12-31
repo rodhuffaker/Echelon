@@ -521,6 +521,48 @@ fn import_gedcom_creates_people_aliases_and_links() {
 }
 
 #[test]
+fn import_gedcom_selected_only_writes_the_chosen_people_and_their_links() {
+    use echelon::gedcom;
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("selected-import.ech")).unwrap();
+    let text = "\
+0 HEAD
+0 @I1@ INDI
+1 NAME John /Smith/
+0 @I2@ INDI
+1 NAME Mary /Jones/
+0 @I3@ INDI
+1 NAME Baby /Smith/
+0 @F1@ FAM
+1 HUSB @I1@
+1 WIFE @I2@
+1 CHIL @I3@
+0 TRLR
+";
+    let tree = gedcom::parse(text).unwrap();
+    let keep: std::collections::HashSet<String> =
+        ["I1".to_string(), "I3".to_string()].into_iter().collect();
+    let count = store.import_gedcom_selected(&tree, &keep).unwrap();
+    assert_eq!(count, 2);
+
+    let people = store.load_people().unwrap();
+    assert_eq!(people.len(), 2);
+    assert!(people.iter().any(|p| p.name == "John Smith"));
+    assert!(people.iter().any(|p| p.name == "Baby Smith"));
+    assert!(!people.iter().any(|p| p.name == "Mary Jones"));
+
+    let baby = people.iter().find(|p| p.name == "Baby Smith").unwrap();
+    let parents = store.parents_of(&baby.id).unwrap();
+    assert_eq!(
+        parents.len(),
+        1,
+        "the excluded mother should not be linked in"
+    );
+    let john = people.iter().find(|p| p.name == "John Smith").unwrap();
+    assert!(parents.contains(&john.id));
+}
+
+#[test]
 fn enriched_source_metadata_round_trips_through_gedcom() {
     let dir = tempfile::tempdir().unwrap();
     let mut original = Store::open(&dir.path().join("source-export.ech")).unwrap();
