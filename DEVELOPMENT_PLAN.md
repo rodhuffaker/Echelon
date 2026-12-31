@@ -207,7 +207,13 @@ restored.
 - [x] Add printable/exportable family group sheets. A family group sheet can
       be saved as print-ready HTML with immediate family, events, facts, and
       cited source titles.
-- [ ] Add ancestor reports, descendant reports, and standalone source lists.
+- [x] Add ancestor reports, descendant reports, and standalone source lists.
+      Ancestor and descendant reports group every recorded relative of the
+      selected person by generation (reusing the tree view's layout and
+      pedigree-collapse handling), each with events, facts, and cited source
+      titles; the source list is a standalone, person-independent table of
+      every source with its metadata and any linked repository or collection.
+      All three export as print-ready HTML alongside the family group sheet.
 - [ ] Add print-ready PDF and image exports with page sizing, privacy options,
       and readable citations.
 

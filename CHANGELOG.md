@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+- Profile Overview can export print-ready HTML ancestor and descendant
+  reports: every recorded relative on that side of the tree, grouped by
+  generation, with events, facts, and cited source titles. The Sources tab
+  can export a standalone source list covering every source in the database
+  and any linked repository or collection, independent of any one person.
+
 ## [0.2.0] - 2026-12-30
 
 ### Fixed

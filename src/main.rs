@@ -136,6 +136,7 @@ struct EchelonApp {
     export_include_opaque_records: bool,
     tree_export_name: String,
     report_export_name: String,
+    report_kind: ReportKind,
     picker_task: Option<PickerTab>,
     picker_location: String,
     picker_location_error: Option<String>,
@@ -397,9 +398,61 @@ impl PickerTab {
             Self::Import => "Import GEDCOM",
             Self::Export => "Export GEDCOM",
             Self::ExportTree => "Export family tree",
-            Self::ExportReport => "Export family group sheet",
+            Self::ExportReport => "Export report",
             Self::Backups => "Backups",
         }
+    }
+}
+
+/// Which printable report the `ExportReport` picker tab is producing. Each
+/// kind picks its own default filename and, except `SourceList`, needs a
+/// selected focus person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReportKind {
+    FamilyGroup,
+    Ancestors,
+    Descendants,
+    SourceList,
+}
+
+impl ReportKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::FamilyGroup => "Family group sheet",
+            Self::Ancestors => "Ancestor report",
+            Self::Descendants => "Descendant report",
+            Self::SourceList => "Source list",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::FamilyGroup => {
+                "Save an immediate family group sheet with recorded relationships, events, facts, and source titles. Open the HTML file in a browser to print it or save it as PDF."
+            }
+            Self::Ancestors => {
+                "Save every recorded ancestor of the selected person, grouped by generation, with events, facts, and cited source titles. Open the HTML file in a browser to print it or save it as PDF."
+            }
+            Self::Descendants => {
+                "Save every recorded descendant of the selected person, grouped by generation, with events, facts, and cited source titles. Open the HTML file in a browser to print it or save it as PDF."
+            }
+            Self::SourceList => {
+                "Save a standalone list of every source in this database, with its metadata and linked repository or collection. Open the HTML file in a browser to print it or save it as PDF."
+            }
+        }
+    }
+
+    fn default_filename(self) -> &'static str {
+        match self {
+            Self::FamilyGroup => "family-group.html",
+            Self::Ancestors => "ancestor-report.html",
+            Self::Descendants => "descendant-report.html",
+            Self::SourceList => "source-list.html",
+        }
+    }
+
+    fn needs_focus(self) -> bool {
+        !matches!(self, Self::SourceList)
     }
 }
 
@@ -562,6 +615,7 @@ impl EchelonApp {
             export_include_opaque_records: false,
             tree_export_name: "family-tree.svg".to_owned(),
             report_export_name: "family-group.html".to_owned(),
+            report_kind: ReportKind::FamilyGroup,
             picker_task: None,
             picker_location: String::new(),
             picker_location_error: None,
@@ -2641,6 +2695,284 @@ impl EchelonApp {
         Ok(())
     }
 
+    /// Appends "Events" and "Facts and claims" tables covering every id in
+    /// `member_ids`, in the same shape `export_family_group_html` uses, so
+    /// ancestor and descendant reports read the same way a group sheet does.
+    fn append_events_and_facts_html(
+        &self,
+        html: &mut String,
+        member_ids: &std::collections::BTreeSet<String>,
+        people: &[Person],
+        events: &[echelon::Event],
+        sources: &[echelon::Source],
+    ) -> Result<(), String> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or("No database is open to export.")?;
+        let display = |id: &str| {
+            people
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| id.to_owned())
+        };
+        html.push_str("<h2>Events</h2><table><thead><tr><th>Event</th><th>Date</th><th>Place</th><th>Source</th></tr></thead><tbody>");
+        for event in events.iter().filter(|e| {
+            member_ids.contains(&e.person)
+                || e.partner.as_ref().is_some_and(|p| member_ids.contains(p))
+        }) {
+            let source = event
+                .source
+                .as_deref()
+                .and_then(|id| sources.iter().find(|s| s.id == id))
+                .map(|s| s.title.as_str())
+                .unwrap_or("");
+            html.push_str(&format!(
+                "<tr><td>{} · {}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                xml_escape(&display(&event.person)),
+                xml_escape(&event.kind),
+                xml_escape(event.date.as_deref().unwrap_or("")),
+                xml_escape(event.place.as_deref().unwrap_or("")),
+                xml_escape(source)
+            ));
+        }
+        html.push_str("</tbody></table><h2>Facts and claims</h2><table><thead><tr><th>Person</th><th>Claim</th><th>Date and place</th><th>Status and sources</th></tr></thead><tbody>");
+        for id in member_ids {
+            for fact in store
+                .load_facts(id)
+                .map_err(|e| format!("Cannot load facts: {e}"))?
+            {
+                let claim = format!(
+                    "{}{}",
+                    fact.kind,
+                    fact.value
+                        .as_deref()
+                        .map(|v| format!(": {v}"))
+                        .unwrap_or_default()
+                );
+                let date_place = [fact.date.as_deref(), fact.place.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let cited = fact
+                    .citations
+                    .iter()
+                    .filter_map(|c| {
+                        sources
+                            .iter()
+                            .find(|s| s.id == c.source)
+                            .map(|s| s.title.as_str())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                html.push_str(&format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{} · {}</td></tr>",
+                    xml_escape(&display(id)),
+                    xml_escape(&claim),
+                    xml_escape(&date_place),
+                    xml_escape(&fact.status),
+                    xml_escape(&cited)
+                ));
+            }
+        }
+        html.push_str("</tbody></table>");
+        Ok(())
+    }
+
+    /// How far `distance` generations sit from the focus person, as a plain
+    /// English label ("Parents", "Grandparents", "Great-grandparents", ...
+    /// or the same words with "children" for the descending direction).
+    fn generation_label(distance: i32, ascending: bool) -> String {
+        match distance {
+            0 => "Self".to_owned(),
+            1 if ascending => "Parents".to_owned(),
+            1 => "Children".to_owned(),
+            2 if ascending => "Grandparents".to_owned(),
+            2 => "Grandchildren".to_owned(),
+            n if ascending => format!("{}Grandparents", "Great-".repeat((n - 2) as usize)),
+            n => format!("{}Grandchildren", "Great-".repeat((n - 2) as usize)),
+        }
+    }
+
+    /// Shared body for the ancestor and descendant reports: a generation-by-
+    /// generation table of the selected person's relatives on one side of
+    /// the tree, each row naming the within-report parent(s) that connect it
+    /// back toward the focus, followed by the usual events and facts tables.
+    fn export_lineage_report_html(
+        &mut self,
+        path: &Path,
+        focus: &str,
+        ascending: bool,
+    ) -> Result<(), String> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or("No database is open to export.")?;
+        let people = store
+            .load_people()
+            .map_err(|e| format!("Cannot load people: {e}"))?;
+        let relationships = store
+            .load_relationships()
+            .map_err(|e| format!("Cannot load relationships: {e}"))?;
+        let events = store
+            .load_events()
+            .map_err(|e| format!("Cannot load events: {e}"))?;
+        let sources = store
+            .load_sources()
+            .map_err(|e| format!("Cannot load sources: {e}"))?;
+        let links = store
+            .all_links()
+            .map_err(|e| format!("Cannot load family links: {e}"))?;
+        let person = people
+            .iter()
+            .find(|p| p.id == focus)
+            .ok_or("Selected person no longer exists.")?;
+        let layout = if ascending {
+            echelon::tree::layout(&links, focus, 50, 0)
+        } else {
+            echelon::tree::layout(&links, focus, 0, 50)
+        };
+        let display = |id: &str| {
+            people
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| id.to_owned())
+        };
+        let member_ids: std::collections::BTreeSet<String> =
+            layout.nodes.iter().map(|n| n.id.clone()).collect();
+        let mut by_generation: std::collections::BTreeMap<i32, Vec<&echelon::tree::Node>> =
+            std::collections::BTreeMap::new();
+        for node in &layout.nodes {
+            let distance = if ascending { -node.col } else { node.col };
+            by_generation.entry(distance).or_default().push(node);
+        }
+        let (title, noun) = if ascending {
+            ("Ancestor report", "ancestors")
+        } else {
+            ("Descendant report", "descendants")
+        };
+        let mut html = format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title><style>body{{font:14px Georgia,serif;max-width:900px;margin:2rem auto;color:#222}}h1,h2{{font-family:Arial,sans-serif}}table{{width:100%;border-collapse:collapse;margin:1rem 0}}th,td{{border:1px solid #aaa;padding:.45rem;text-align:left;vertical-align:top}}th{{background:#eee}}.muted{{color:#555}}@media print{{body{{margin:0;max-width:none}}h2{{break-after:avoid}}tr{{break-inside:avoid}}}}</style></head><body>",
+        );
+        html.push_str(&format!(
+            "<h1>{}: {}</h1><p class=\"muted\">Prepared from the Echelon database · Person ID {} · {} recorded {}, not counting self</p>",
+            xml_escape(title),
+            xml_escape(&person.name),
+            xml_escape(&person.id),
+            member_ids.len().saturating_sub(1),
+            noun
+        ));
+        for (distance, mut nodes) in by_generation {
+            nodes.sort_by(|a, b| a.row.total_cmp(&b.row));
+            html.push_str(&format!(
+                "<h2>Generation {} — {}</h2><table><thead><tr><th>Person</th><th>Sex</th><th>Birth</th><th>Death</th><th>Connects through</th></tr></thead><tbody>",
+                distance + 1,
+                xml_escape(&Self::generation_label(distance, ascending))
+            ));
+            for node in nodes {
+                let Some(p) = people.iter().find(|p| p.id == node.id) else {
+                    continue;
+                };
+                let through = relationships
+                    .iter()
+                    .filter(|r| {
+                        if ascending {
+                            r.child == node.id && member_ids.contains(&r.parent)
+                        } else {
+                            r.parent == node.id && member_ids.contains(&r.child)
+                        }
+                    })
+                    .map(|r| {
+                        let other = if ascending { &r.parent } else { &r.child };
+                        format!("{} ({})", display(other), r.relationship_type)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                html.push_str(&format!(
+                    "<tr><td>{}</td><td>{}</td><td>{} · {}</td><td>{} · {}</td><td>{}</td></tr>",
+                    xml_escape(&p.name),
+                    xml_escape(p.sex.as_deref().unwrap_or("Not recorded")),
+                    xml_escape(p.birth_date.as_deref().unwrap_or("Date not recorded")),
+                    xml_escape(p.birth_place.as_deref().unwrap_or("Place not recorded")),
+                    xml_escape(p.death_date.as_deref().unwrap_or("Date not recorded")),
+                    xml_escape(p.death_place.as_deref().unwrap_or("Place not recorded")),
+                    xml_escape(&through)
+                ));
+            }
+            html.push_str("</tbody></table>");
+        }
+        self.append_events_and_facts_html(&mut html, &member_ids, &people, &events, &sources)?;
+        html.push_str("<p class=\"muted\">Dates, places, relationships, and conclusions are shown as recorded. Use the browser's Print command to print or save as PDF.</p></body></html>");
+        std::fs::write(path, html).map_err(|e| format!("Cannot write report: {e}"))?;
+        self.notice = format!("Exported {} to {}.", title.to_lowercase(), path.display());
+        Ok(())
+    }
+
+    /// Every source in the database with its metadata and any linked
+    /// repository or collection, independent of any one person.
+    fn export_source_list_html(&mut self, path: &Path) -> Result<(), String> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or("No database is open to export.")?;
+        let mut sources = store
+            .load_sources()
+            .map_err(|e| format!("Cannot load sources: {e}"))?;
+        let repositories = store
+            .load_repositories()
+            .map_err(|e| format!("Cannot load repositories: {e}"))?;
+        let collections = store
+            .load_collections()
+            .map_err(|e| format!("Cannot load collections: {e}"))?;
+        sources.sort_by(|a, b| a.title.cmp(&b.title));
+        let mut html = String::from(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Source list</title><style>body{font:14px Georgia,serif;max-width:900px;margin:2rem auto;color:#222}h1,h2{font-family:Arial,sans-serif}table{width:100%;border-collapse:collapse;margin:1rem 0}th,td{border:1px solid #aaa;padding:.45rem;text-align:left;vertical-align:top}th{background:#eee}.muted{color:#555}@media print{body{margin:0;max-width:none}h2{break-after:avoid}tr{break-inside:avoid}}</style></head><body>",
+        );
+        html.push_str(&format!(
+            "<h1>Source list</h1><p class=\"muted\">Prepared from the Echelon database · {} source{}</p><table><thead><tr><th>Title</th><th>Type and quality</th><th>Creator</th><th>Publication</th><th>Repository</th><th>Collection</th><th>Date</th><th>Detail</th></tr></thead><tbody>",
+            sources.len(),
+            if sources.len() == 1 { "" } else { "s" }
+        ));
+        for source in &sources {
+            let repository_name = source
+                .repository_id
+                .as_deref()
+                .and_then(|id| repositories.iter().find(|r| r.id == id))
+                .map(|r| r.name.as_str())
+                .or(source.repository.as_deref())
+                .unwrap_or("");
+            let collection_name = source
+                .collection_id
+                .as_deref()
+                .and_then(|id| collections.iter().find(|c| c.id == id))
+                .map(|c| c.name.as_str())
+                .unwrap_or("");
+            let type_quality = [source.source_type.as_deref(), source.quality.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            html.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                xml_escape(&source.title),
+                xml_escape(&type_quality),
+                xml_escape(source.creator.as_deref().unwrap_or("")),
+                xml_escape(source.publication.as_deref().unwrap_or("")),
+                xml_escape(repository_name),
+                xml_escape(collection_name),
+                xml_escape(source.source_date.as_deref().unwrap_or("")),
+                xml_escape(source.detail.as_deref().unwrap_or(""))
+            ));
+        }
+        html.push_str("</tbody></table><p class=\"muted\">Use the browser's Print command to print or save as PDF.</p></body></html>");
+        std::fs::write(path, html).map_err(|e| format!("Cannot write report: {e}"))?;
+        self.notice = format!("Exported source list to {}.", path.display());
+        Ok(())
+    }
+
     fn export_fan_tree_svg(
         &mut self,
         path: &Path,
@@ -3467,7 +3799,7 @@ impl EchelonApp {
     fn draw_profile_overview(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
         let mut edit_action = None;
         let mut delete_action = None;
-        let mut report_requested = false;
+        let mut report_requested: Option<ReportKind> = None;
         let mut save_alias_requested = false;
         let mut remove_alias_requested = None;
         card_frame(pal).show(ui, |ui| {
@@ -3537,7 +3869,13 @@ impl EchelonApp {
                         self.pending_delete = Some(person.id.clone());
                     }
                     if ui.button("Export family group sheet…").clicked() {
-                        report_requested = true;
+                        report_requested = Some(ReportKind::FamilyGroup);
+                    }
+                    if ui.button("Export ancestor report…").clicked() {
+                        report_requested = Some(ReportKind::Ancestors);
+                    }
+                    if ui.button("Export descendant report…").clicked() {
+                        report_requested = Some(ReportKind::Descendants);
                     }
                 });
                 if self.pending_delete.as_deref() == Some(person.id.as_str()) {
@@ -3582,12 +3920,13 @@ impl EchelonApp {
         if save_alias_requested {
             self.save_alias();
         }
-        if report_requested {
+        if let Some(kind) = report_requested {
             let stem = Path::new(&self.database_path)
                 .file_stem()
                 .unwrap_or_default()
                 .to_string_lossy();
-            self.report_export_name = format!("{}-family-group.html", stem);
+            self.report_kind = kind;
+            self.report_export_name = format!("{}-{}", stem, kind.default_filename());
             self.picker_dir = Path::new(&self.database_path)
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
@@ -4473,9 +4812,15 @@ impl EchelonApp {
         let mut add_source = false;
         let mut save_source = None;
         let mut delete_source = None;
+        let mut source_list_requested = false;
         card_frame(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.heading("Sources");
+            ui.horizontal(|ui| {
+                ui.heading("Sources");
+                if ui.button("Export source list…").clicked() {
+                    source_list_requested = true;
+                }
+            });
             ui.add_space(10.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.source_query)
@@ -4646,6 +4991,22 @@ impl EchelonApp {
                 }
             }
         });
+        if source_list_requested {
+            let stem = Path::new(&self.database_path)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy();
+            self.report_kind = ReportKind::SourceList;
+            self.report_export_name =
+                format!("{}-{}", stem, ReportKind::SourceList.default_filename());
+            self.picker_dir = Path::new(&self.database_path)
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            self.set_database_task(Some(PickerTab::ExportReport));
+            self.view = MainView::Database;
+            return;
+        }
         if let Some(store) = self.store.as_mut() {
             if add_source {
                 match store.add_source_with_metadata(
@@ -6567,12 +6928,25 @@ impl EchelonApp {
                             });
                         }
                         PickerTab::ExportReport => {
-                            ui.label(egui::RichText::new("Save an immediate family group sheet with recorded relationships, events, facts, and source titles. Open the HTML file in a browser to print it or save it as PDF.").color(pal.muted));
+                            ui.horizontal(|ui| {
+                                for kind in [ReportKind::FamilyGroup, ReportKind::Ancestors, ReportKind::Descendants, ReportKind::SourceList] {
+                                    if ui.selectable_label(self.report_kind == kind, kind.label()).clicked()
+                                        && self.report_kind != kind
+                                    {
+                                        self.report_kind = kind;
+                                        self.report_export_name = kind.default_filename().to_owned();
+                                    }
+                                }
+                            });
+                            ui.label(egui::RichText::new(self.report_kind.description()).color(pal.muted));
+                            if self.report_kind.needs_focus() && self.selected_id.is_none() {
+                                ui.colored_label(pal.accent_deep, "Select a person first to report on their lineage.");
+                            }
                             file_browser(ui, pal, &mut self.picker_dir, &mut self.picker_location,
                                 &mut self.picker_location_error, |_| false, "No subfolders here.");
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(&mut self.report_export_name)
-                                    .hint_text("family-group.html").desired_width(260.0));
+                                    .hint_text(self.report_kind.default_filename()).desired_width(260.0));
                                 if ui.button("Export report").clicked() { report_export_requested = true; }
                             });
                         }
@@ -6676,11 +7050,26 @@ impl EchelonApp {
                     name.with_extension("html")
                 };
                 let target = self.picker_dir.join(name);
-                let result = self
-                    .selected_id
-                    .clone()
-                    .ok_or_else(|| "Select a person before exporting a report.".to_owned())
-                    .and_then(|focus| self.export_family_group_html(&target, &focus));
+                let kind = self.report_kind;
+                let result = if kind == ReportKind::SourceList {
+                    self.export_source_list_html(&target)
+                } else {
+                    self.selected_id
+                        .clone()
+                        .ok_or_else(|| "Select a person before exporting a report.".to_owned())
+                        .and_then(|focus| match kind {
+                            ReportKind::FamilyGroup => {
+                                self.export_family_group_html(&target, &focus)
+                            }
+                            ReportKind::Ancestors => {
+                                self.export_lineage_report_html(&target, &focus, true)
+                            }
+                            ReportKind::Descendants => {
+                                self.export_lineage_report_html(&target, &focus, false)
+                            }
+                            ReportKind::SourceList => unreachable!(),
+                        })
+                };
                 match result {
                     Ok(()) => self.set_database_task(None),
                     Err(error) => self.notice = error,
