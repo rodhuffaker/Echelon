@@ -30,11 +30,11 @@ undo/redo, backups, themes, and SVG tree export. The latest test run
 passed 154 tests with 1 ignored.
 
 The main limitations are structural: facts and citations are still relatively
-simple, dates and places are mostly free text, GEDCOM support is a focused
-subset (it still cannot carry media, research tasks, or enriched source
-metadata), and there are no import preview, merge workflow, duplicate
-detection, database repair tools, export privacy controls, printable
-reports, or installable release packages yet.
+simple, dates and places are mostly free text, and GEDCOM support is a
+focused subset. A `cargo deb` build now produces an installable `.deb` for
+Debian/Ubuntu (`packaging/echelon.desktop`, `packaging/icons/`); it is
+unsigned and Debian/Ubuntu-only, and there is no release checklist or
+upgrade/uninstall guidance yet (Milestone 7).
 
 ## Delivery principles
 
@@ -259,7 +259,10 @@ uncertainty, and can be exported without changing the database.
 - [ ] Add in-app help for genealogy terms, source citations, import behavior,
       backups, and privacy settings.
 - [ ] Package signed or verifiable desktop builds for the supported operating
-      systems, with upgrade and uninstall guidance.
+      systems, with upgrade and uninstall guidance. `cargo deb` now builds an
+      unsigned Debian/Ubuntu `.deb` (desktop entry, hicolor icons, dependency
+      hints for winit/wgpu's dlopen'd windowing and graphics libraries); other
+      operating systems, signing, and upgrade/uninstall guidance remain.
 - [ ] Define a release checklist covering migrations, backup/restore, GEDCOM
       fixtures, performance, and clean-install testing.
 - [ ] Publish a stable database compatibility policy and user-facing changelog.

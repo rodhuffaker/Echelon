@@ -2,6 +2,39 @@
 name = "echelon"
 version = "0.2.0"
 edition = "2024"
+description = "A standalone, local-first genealogy research and publishing application."
+authors = ["Rod Huffaker <rod.huffaker@gmail.com>"]
+
+[package.metadata.deb]
+maintainer = "Rod Huffaker <rod.huffaker@gmail.com>"
+copyright = "2026, Rod Huffaker <rod.huffaker@gmail.com>"
+extended-description = """\
+Echelon is a standalone, local-first genealogy research and publishing \
+application. It keeps your family tree in a single SQLite database on your \
+own machine, with fast search, duplicate detection and merging, GEDCOM \
+5.5.1/7.0 import and export, and printable family group, ancestor, \
+descendant, and source-list reports."""
+section = "utils"
+priority = "optional"
+depends = "$auto"
+# eframe/winit and wgpu dlopen their windowing and graphics backends at
+# runtime instead of linking them, so `$auto` (from `ldd`) only finds libc.
+# These are a soft recommendation rather than a hard dependency because only
+# one windowing backend (Wayland or X11) and one graphics backend (Vulkan or
+# EGL/GL) need actually be present; nearly every desktop already has both.
+recommends = "libwayland-client0, libwayland-egl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcb1, libxi6, libxcursor1, libvulkan1, libegl1"
+assets = [
+    ["target/release/echelon", "usr/bin/", "755"],
+    ["packaging/echelon.desktop", "usr/share/applications/", "644"],
+    ["packaging/icons/echelon-16.png", "usr/share/icons/hicolor/16x16/apps/echelon.png", "644"],
+    ["packaging/icons/echelon-32.png", "usr/share/icons/hicolor/32x32/apps/echelon.png", "644"],
+    ["packaging/icons/echelon-48.png", "usr/share/icons/hicolor/48x48/apps/echelon.png", "644"],
+    ["packaging/icons/echelon-64.png", "usr/share/icons/hicolor/64x64/apps/echelon.png", "644"],
+    ["packaging/icons/echelon-128.png", "usr/share/icons/hicolor/128x128/apps/echelon.png", "644"],
+    ["packaging/icons/echelon-256.png", "usr/share/icons/hicolor/256x256/apps/echelon.png", "644"],
+    ["packaging/icons/echelon-512.png", "usr/share/icons/hicolor/512x512/apps/echelon.png", "644"],
+    ["README.md", "usr/share/doc/echelon/README.md", "644"],
+]
 
 [dependencies]
 eframe = { version = "0.34.1", features = ["wgpu"] }

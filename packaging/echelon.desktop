@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Echelon
+Comment=Local-first genealogy research and publishing
+Exec=echelon
+Icon=echelon
+Terminal=false
+Categories=Office;Database;

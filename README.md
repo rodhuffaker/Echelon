@@ -29,6 +29,19 @@ Run the synthetic 10,000-person search benchmark with:
 cargo test --release --bin echelon benchmark_repeated_search_frames -- --ignored --nocapture
 ```
 
+### Building a .deb package (Debian/Ubuntu)
+
+```
+cargo install cargo-deb   # once
+cargo deb
+```
+
+This builds a release binary and packages it with a desktop entry and
+hicolor icons (`packaging/echelon.desktop`, `packaging/icons/`) into
+`target/debian/echelon_<version>-1_amd64.deb`. Install it with
+`sudo apt install ./target/debian/echelon_*.deb` (or `dpkg -i`, then
+`apt-get install -f` to pull in any missing windowing/graphics libraries).
+
 ## Features
 
 ### People and search

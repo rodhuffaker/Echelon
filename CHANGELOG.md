@@ -13,6 +13,9 @@
   PDF, and the three person-focused reports share an "Exclude people
   without a recorded death date" privacy option that omits anyone so
   excluded, treating them as possibly living.
+- Added `cargo-deb` packaging: `cargo deb` now builds a `.deb` with a
+  desktop entry, hicolor app icons, and dependency hints for the windowing
+  and graphics libraries the GUI loads at runtime.
 - Tree view's **Export PNG…** saves any chart mode (ancestor, descendant,
   hourglass, fan, or family group) as a bitmap image alongside the existing
   SVG export.
