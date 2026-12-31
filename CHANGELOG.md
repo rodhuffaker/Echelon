@@ -14,6 +14,9 @@
   warning at all. They now round-trip through a level-1 NOTE tag.
 
 ### Added
+- Profile Overview can export a print-ready HTML family group sheet with the
+  selected person, immediate family, events, facts, and cited source titles.
+  Open it in a browser to print or save as PDF.
 - A Places view groups birth/death, event, and fact places without changing
   their recorded text. Facts with structured coordinates and records with
   matching place text appear on a local coordinate map.

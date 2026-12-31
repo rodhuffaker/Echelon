@@ -21,6 +21,8 @@ GEDCOM import previews record counts, exact-name duplicate candidates, and possi
 
 In Tree view, choose **Export SVG…** to save the selected person's ancestor and descendant chart as a scalable, theme-matched SVG image.
 
+From a person's Overview, choose **Export family group sheet…** to save a print-ready HTML report of the person, immediate family, events, facts, and cited source titles. Open the file in a browser to print it or save it as PDF.
+
 Verify:
 
     cargo test

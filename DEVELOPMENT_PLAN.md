@@ -204,8 +204,10 @@ restored.
       text from vital records, events, and facts; facts with structured
       coordinates appear on an in-app coordinate map, and matching text joins
       those points. Automatic event geocoding remains.
-- [ ] Add printable/exportable family group sheets, ancestor reports,
-      descendant reports, and source lists.
+- [x] Add printable/exportable family group sheets. A family group sheet can
+      be saved as print-ready HTML with immediate family, events, facts, and
+      cited source titles.
+- [ ] Add ancestor reports, descendant reports, and standalone source lists.
 - [ ] Add print-ready PDF and image exports with page sizing, privacy options,
       and readable citations.
 

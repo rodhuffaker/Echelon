@@ -135,6 +135,7 @@ struct EchelonApp {
     export_include_private_notes: bool,
     export_include_opaque_records: bool,
     tree_export_name: String,
+    report_export_name: String,
     picker_task: Option<PickerTab>,
     picker_location: String,
     picker_location_error: Option<String>,
@@ -384,6 +385,7 @@ enum PickerTab {
     Import,
     Export,
     ExportTree,
+    ExportReport,
     Backups,
 }
 
@@ -395,6 +397,7 @@ impl PickerTab {
             Self::Import => "Import GEDCOM",
             Self::Export => "Export GEDCOM",
             Self::ExportTree => "Export family tree",
+            Self::ExportReport => "Export family group sheet",
             Self::Backups => "Backups",
         }
     }
@@ -558,6 +561,7 @@ impl EchelonApp {
             export_include_private_notes: false,
             export_include_opaque_records: false,
             tree_export_name: "family-tree.svg".to_owned(),
+            report_export_name: "family-group.html".to_owned(),
             picker_task: None,
             picker_location: String::new(),
             picker_location_error: None,
@@ -2459,6 +2463,184 @@ impl EchelonApp {
         Ok(())
     }
 
+    fn export_family_group_html(&mut self, path: &Path, focus: &str) -> Result<(), String> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or("No database is open to export.")?;
+        let people = store
+            .load_people()
+            .map_err(|e| format!("Cannot load people: {e}"))?;
+        let relationships = store
+            .load_relationships()
+            .map_err(|e| format!("Cannot load relationships: {e}"))?;
+        let events = store
+            .load_events()
+            .map_err(|e| format!("Cannot load events: {e}"))?;
+        let sources = store
+            .load_sources()
+            .map_err(|e| format!("Cannot load sources: {e}"))?;
+        let person = people
+            .iter()
+            .find(|p| p.id == focus)
+            .ok_or("Selected person no longer exists.")?;
+        let mut member_ids = std::collections::BTreeSet::from([focus.to_owned()]);
+        for relation in &relationships {
+            if relation.child == focus {
+                member_ids.insert(relation.parent.clone());
+            }
+            if relation.parent == focus {
+                member_ids.insert(relation.child.clone());
+            }
+        }
+        for event in &events {
+            if event.person == focus {
+                if let Some(partner) = &event.partner {
+                    member_ids.insert(partner.clone());
+                }
+            }
+            if event.partner.as_deref() == Some(focus) {
+                member_ids.insert(event.person.clone());
+            }
+        }
+        let display = |id: &str| {
+            people
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| id.to_owned())
+        };
+        let mut html = String::from(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Family group sheet</title><style>body{font:14px Georgia,serif;max-width:900px;margin:2rem auto;color:#222}h1,h2{font-family:Arial,sans-serif}table{width:100%;border-collapse:collapse;margin:1rem 0}th,td{border:1px solid #aaa;padding:.45rem;text-align:left;vertical-align:top}th{background:#eee}.muted{color:#555}@media print{body{margin:0;max-width:none}h2{break-after:avoid}tr{break-inside:avoid}}</style></head><body>",
+        );
+        html.push_str(&format!("<h1>Family group sheet: {}</h1><p class=\"muted\">Prepared from the Echelon database · Person ID {}</p><h2>Selected person</h2><p><b>{}</b> · {} · Born: {} at {} · Died: {} at {}</p>", xml_escape(&person.name), xml_escape(&person.id), xml_escape(&person.name), xml_escape(person.sex.as_deref().unwrap_or("Sex not recorded")), xml_escape(person.birth_date.as_deref().unwrap_or("Date not recorded")), xml_escape(person.birth_place.as_deref().unwrap_or("Place not recorded")), xml_escape(person.death_date.as_deref().unwrap_or("Date not recorded")), xml_escape(person.death_place.as_deref().unwrap_or("Place not recorded"))));
+        html.push_str("<h2>Immediate family</h2><table><thead><tr><th>Person</th><th>Relationship</th><th>Dates and places</th><th>Sources</th></tr></thead><tbody>");
+        for relation in &relationships {
+            let (id, role) = if relation.child == focus {
+                (
+                    &relation.parent,
+                    format!("Parent · {}", relation.relationship_type),
+                )
+            } else if relation.parent == focus {
+                (
+                    &relation.child,
+                    format!("Child · {}", relation.relationship_type),
+                )
+            } else {
+                continue;
+            };
+            let details = [relation.date.as_deref(), relation.place.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let cited = relation
+                .citations
+                .iter()
+                .filter_map(|citation| {
+                    sources
+                        .iter()
+                        .find(|source| source.id == citation.source)
+                        .map(|source| source.title.as_str())
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            html.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                xml_escape(&display(id)),
+                xml_escape(&role),
+                xml_escape(&details),
+                xml_escape(&cited)
+            ));
+        }
+        for event in &events {
+            let partner = if event.person == focus {
+                event.partner.as_deref()
+            } else if event.partner.as_deref() == Some(focus) {
+                Some(event.person.as_str())
+            } else {
+                None
+            };
+            if let Some(id) = partner {
+                let details = [event.date.as_deref(), event.place.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                html.push_str(&format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    xml_escape(&display(id)),
+                    xml_escape(event.partnership_type.as_deref().unwrap_or("Marriage")),
+                    xml_escape(&details)
+                ));
+            }
+        }
+        html.push_str("</tbody></table><h2>Events</h2><table><thead><tr><th>Event</th><th>Date</th><th>Place</th><th>Source</th></tr></thead><tbody>");
+        for event in events.iter().filter(|e| {
+            member_ids.contains(&e.person)
+                || e.partner.as_ref().is_some_and(|p| member_ids.contains(p))
+        }) {
+            let source = event
+                .source
+                .as_deref()
+                .and_then(|id| sources.iter().find(|s| s.id == id))
+                .map(|s| s.title.as_str())
+                .unwrap_or("");
+            html.push_str(&format!(
+                "<tr><td>{} · {}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                xml_escape(&display(&event.person)),
+                xml_escape(&event.kind),
+                xml_escape(event.date.as_deref().unwrap_or("")),
+                xml_escape(event.place.as_deref().unwrap_or("")),
+                xml_escape(source)
+            ));
+        }
+        html.push_str("</tbody></table><h2>Facts and claims</h2><table><thead><tr><th>Person</th><th>Claim</th><th>Date and place</th><th>Status and sources</th></tr></thead><tbody>");
+        for id in &member_ids {
+            for fact in store
+                .load_facts(id)
+                .map_err(|e| format!("Cannot load facts: {e}"))?
+            {
+                let claim = format!(
+                    "{}{}",
+                    fact.kind,
+                    fact.value
+                        .as_deref()
+                        .map(|v| format!(": {v}"))
+                        .unwrap_or_default()
+                );
+                let date_place = [fact.date.as_deref(), fact.place.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let cited = fact
+                    .citations
+                    .iter()
+                    .filter_map(|c| {
+                        sources
+                            .iter()
+                            .find(|s| s.id == c.source)
+                            .map(|s| s.title.as_str())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                html.push_str(&format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{} · {}</td></tr>",
+                    xml_escape(&display(id)),
+                    xml_escape(&claim),
+                    xml_escape(&date_place),
+                    xml_escape(&fact.status),
+                    xml_escape(&cited)
+                ));
+            }
+        }
+        html.push_str("</tbody></table><p class=\"muted\">Dates, places, relationships, and conclusions are shown as recorded. Use the browser's Print command to print or save as PDF.</p></body></html>");
+        std::fs::write(path, html).map_err(|e| format!("Cannot write report: {e}"))?;
+        self.notice = format!("Exported family group sheet to {}.", path.display());
+        Ok(())
+    }
+
     fn export_fan_tree_svg(
         &mut self,
         path: &Path,
@@ -3285,6 +3467,7 @@ impl EchelonApp {
     fn draw_profile_overview(&mut self, ui: &mut egui::Ui, pal: Palette, person: &Person) {
         let mut edit_action = None;
         let mut delete_action = None;
+        let mut report_requested = false;
         let mut save_alias_requested = false;
         let mut remove_alias_requested = None;
         card_frame(pal).show(ui, |ui| {
@@ -3353,6 +3536,9 @@ impl EchelonApp {
                     if ui.button("Delete person…").clicked() {
                         self.pending_delete = Some(person.id.clone());
                     }
+                    if ui.button("Export family group sheet…").clicked() {
+                        report_requested = true;
+                    }
                 });
                 if self.pending_delete.as_deref() == Some(person.id.as_str()) {
                     ui.add_space(6.0);
@@ -3395,6 +3581,20 @@ impl EchelonApp {
         });
         if save_alias_requested {
             self.save_alias();
+        }
+        if report_requested {
+            let stem = Path::new(&self.database_path)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy();
+            self.report_export_name = format!("{}-family-group.html", stem);
+            self.picker_dir = Path::new(&self.database_path)
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            self.set_database_task(Some(PickerTab::ExportReport));
+            self.view = MainView::Database;
+            return;
         }
         if let Some(alias) = remove_alias_requested {
             self.remove_alias(&alias);
@@ -6000,6 +6200,7 @@ impl EchelonApp {
         let mut import_confirmed = false;
         let mut export_requested = false;
         let mut tree_export_requested = false;
+        let mut report_export_requested = false;
         let mut recent_requested = None;
         let mut restore_requested = None;
         let pal = Palette::by_name(&self.theme_name);
@@ -6365,6 +6566,16 @@ impl EchelonApp {
                                 if ui.button("Export SVG").clicked() { tree_export_requested = true; }
                             });
                         }
+                        PickerTab::ExportReport => {
+                            ui.label(egui::RichText::new("Save an immediate family group sheet with recorded relationships, events, facts, and source titles. Open the HTML file in a browser to print it or save it as PDF.").color(pal.muted));
+                            file_browser(ui, pal, &mut self.picker_dir, &mut self.picker_location,
+                                &mut self.picker_location_error, |_| false, "No subfolders here.");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut self.report_export_name)
+                                    .hint_text("family-group.html").desired_width(260.0));
+                                if ui.button("Export report").clicked() { report_export_requested = true; }
+                            });
+                        }
                     }
                 });
             });
@@ -6445,6 +6656,31 @@ impl EchelonApp {
                     .clone()
                     .ok_or_else(|| "Select a person before exporting a tree.".to_owned())
                     .and_then(|focus| self.export_tree_svg(&target, &focus));
+                match result {
+                    Ok(()) => self.set_database_task(None),
+                    Err(error) => self.notice = error,
+                }
+            }
+        }
+        if report_export_requested {
+            let name = Path::new(self.report_export_name.trim());
+            if self.report_export_name.trim().is_empty()
+                || name.components().count() != 1
+                || name.file_name().is_none()
+            {
+                self.notice = "Use a filename with no folder separators for export.".into();
+            } else {
+                let name = if name.extension().is_some() {
+                    name.to_path_buf()
+                } else {
+                    name.with_extension("html")
+                };
+                let target = self.picker_dir.join(name);
+                let result = self
+                    .selected_id
+                    .clone()
+                    .ok_or_else(|| "Select a person before exporting a report.".to_owned())
+                    .and_then(|focus| self.export_family_group_html(&target, &focus));
                 match result {
                     Ok(()) => self.set_database_task(None),
                     Err(error) => self.notice = error,
