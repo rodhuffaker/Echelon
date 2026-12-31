@@ -3,6 +3,7 @@ use echelon::{
     storage::{Store, default_database_path},
 };
 use eframe::egui;
+use resvg::{tiny_skia, usvg};
 use std::path::Path;
 
 struct EchelonApp {
@@ -137,6 +138,8 @@ struct EchelonApp {
     tree_export_name: String,
     report_export_name: String,
     report_kind: ReportKind,
+    report_page_size: ReportPageSize,
+    report_exclude_undated_deaths: bool,
     picker_task: Option<PickerTab>,
     picker_location: String,
     picker_location_error: Option<String>,
@@ -456,6 +459,40 @@ impl ReportKind {
     }
 }
 
+/// The physical page size a printable report's `@page` CSS rule requests
+/// when printed or saved as PDF from a browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReportPageSize {
+    Letter,
+    A4,
+}
+
+impl ReportPageSize {
+    fn css(self) -> &'static str {
+        match self {
+            Self::Letter => "letter",
+            Self::A4 => "a4",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Letter => "Letter",
+            Self::A4 => "A4",
+        }
+    }
+}
+
+/// The shared `<!doctype html>` head (title, print-ready stylesheet
+/// including the chosen page size) every report export starts from.
+fn report_html_head(title: &str, page_size: ReportPageSize) -> String {
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title><style>@page{{size:{};margin:1.5cm}}body{{font:14px Georgia,serif;max-width:900px;margin:2rem auto;color:#222}}h1,h2{{font-family:Arial,sans-serif}}table{{width:100%;border-collapse:collapse;margin:1rem 0}}th,td{{border:1px solid #aaa;padding:.45rem;text-align:left;vertical-align:top}}th{{background:#eee}}.muted{{color:#555}}@media print{{body{{margin:0;max-width:none}}h2{{break-after:avoid}}tr{{break-inside:avoid}}}}</style></head><body>",
+        xml_escape(title),
+        page_size.css()
+    )
+}
+
 impl EchelonApp {
     fn open(path: &Path) -> Self {
         let (store, people, links, marriages, notice) = match Store::open(path).and_then(|store| {
@@ -616,6 +653,8 @@ impl EchelonApp {
             tree_export_name: "family-tree.svg".to_owned(),
             report_export_name: "family-group.html".to_owned(),
             report_kind: ReportKind::FamilyGroup,
+            report_page_size: ReportPageSize::Letter,
+            report_exclude_undated_deaths: false,
             picker_task: None,
             picker_location: String::new(),
             picker_location_error: None,
@@ -2428,6 +2467,46 @@ impl EchelonApp {
         if self.tree_mode == TreeDisplayMode::Fan {
             return self.export_fan_tree_svg(path, focus, &lay);
         }
+        let count = lay.nodes.len();
+        let (svg, _, _) = self.build_rectangular_tree_svg(focus, &lay);
+        std::fs::write(path, svg).map_err(|error| format!("Cannot write SVG: {error}"))?;
+        self.notice = format!(
+            "Exported {count} family tree members to {}.",
+            path.display()
+        );
+        Ok(())
+    }
+
+    /// Rasterize the current tree chart (whichever mode is selected) to a PNG
+    /// at twice the SVG's logical size, for a crisp bitmap export alongside
+    /// the scalable SVG.
+    fn export_tree_png(&mut self, path: &Path, focus: &str) -> Result<(), String> {
+        let lay = self.build_tree_layout(focus, self.tree_mode);
+        if lay.nodes.is_empty() {
+            return Err("There is no family tree to export.".into());
+        }
+        let count = lay.nodes.len();
+        let (svg, width, height) = if self.tree_mode == TreeDisplayMode::Fan {
+            self.build_fan_tree_svg(focus, &lay)
+        } else {
+            self.build_rectangular_tree_svg(focus, &lay)
+        };
+        rasterize_svg_to_png(&svg, width, height, path)?;
+        self.notice = format!(
+            "Exported {count} family tree members to {}.",
+            path.display()
+        );
+        Ok(())
+    }
+
+    /// Builds the rectangular (ancestor/descendant/hourglass/family-group)
+    /// tree chart as an SVG document, returning it with its logical pixel
+    /// width and height.
+    fn build_rectangular_tree_svg(
+        &self,
+        focus: &str,
+        lay: &echelon::tree::Layout,
+    ) -> (String, f64, f64) {
         let pal = Palette::by_name(&self.theme_name);
         let (col_w, row_h, box_w, box_h, pad) =
             (210.0_f64, 66.0_f64, 182.0_f64, 50.0_f64, 16.0_f64);
@@ -2456,7 +2535,7 @@ impl EchelonApp {
             .iter()
             .map(|n| (n.id.as_str(), (n.col, n.row)))
             .collect();
-        let relationship_labels = self.tree_relationship_labels(&lay);
+        let relationship_labels = self.tree_relationship_labels(lay);
         let rgb = |c: egui::Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
         let mut svg = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" viewBox=\"0 0 {width:.0} {height:.0}\">\n<rect width=\"100%\" height=\"100%\" fill=\"{}\"/>\n",
@@ -2508,13 +2587,7 @@ impl EchelonApp {
             svg.push_str(&format!("<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{box_w:.0}\" height=\"{box_h:.0}\" rx=\"8\" fill=\"{}\" stroke=\"{}\"/>\n<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"14\" fill=\"{}\">{}</text>\n<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"11\" fill=\"{}\">{}</text>\n", rgb(fill), rgb(pal.hairline), x + 10.0, y + 20.0, rgb(text), xml_escape(&name), x + 10.0, y + 40.0, rgb(secondary), xml_escape(&truncate(&sub, 26))));
         }
         svg.push_str("</svg>\n");
-        std::fs::write(path, svg).map_err(|error| format!("Cannot write SVG: {error}"))?;
-        self.notice = format!(
-            "Exported {} family tree members to {}.",
-            lay.nodes.len(),
-            path.display()
-        );
-        Ok(())
+        (svg, width, height)
     }
 
     fn export_family_group_html(&mut self, path: &Path, focus: &str) -> Result<(), String> {
@@ -2557,6 +2630,7 @@ impl EchelonApp {
                 member_ids.insert(event.person.clone());
             }
         }
+        member_ids.retain(|id| self.report_person_is_retained(&people, focus, id));
         let display = |id: &str| {
             people
                 .iter()
@@ -2564,9 +2638,7 @@ impl EchelonApp {
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| id.to_owned())
         };
-        let mut html = String::from(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Family group sheet</title><style>body{font:14px Georgia,serif;max-width:900px;margin:2rem auto;color:#222}h1,h2{font-family:Arial,sans-serif}table{width:100%;border-collapse:collapse;margin:1rem 0}th,td{border:1px solid #aaa;padding:.45rem;text-align:left;vertical-align:top}th{background:#eee}.muted{color:#555}@media print{body{margin:0;max-width:none}h2{break-after:avoid}tr{break-inside:avoid}}</style></head><body>",
-        );
+        let mut html = report_html_head("Family group sheet", self.report_page_size);
         html.push_str(&format!("<h1>Family group sheet: {}</h1><p class=\"muted\">Prepared from the Echelon database · Person ID {}</p><h2>Selected person</h2><p><b>{}</b> · {} · Born: {} at {} · Died: {} at {}</p>", xml_escape(&person.name), xml_escape(&person.id), xml_escape(&person.name), xml_escape(person.sex.as_deref().unwrap_or("Sex not recorded")), xml_escape(person.birth_date.as_deref().unwrap_or("Date not recorded")), xml_escape(person.birth_place.as_deref().unwrap_or("Place not recorded")), xml_escape(person.death_date.as_deref().unwrap_or("Date not recorded")), xml_escape(person.death_place.as_deref().unwrap_or("Place not recorded"))));
         html.push_str("<h2>Immediate family</h2><table><thead><tr><th>Person</th><th>Relationship</th><th>Dates and places</th><th>Sources</th></tr></thead><tbody>");
         for relation in &relationships {
@@ -2583,6 +2655,9 @@ impl EchelonApp {
             } else {
                 continue;
             };
+            if !member_ids.contains(id) {
+                continue;
+            }
             let details = [relation.date.as_deref(), relation.place.as_deref()]
                 .into_iter()
                 .flatten()
@@ -2615,7 +2690,9 @@ impl EchelonApp {
             } else {
                 None
             };
-            if let Some(id) = partner {
+            if let Some(id) = partner
+                && member_ids.contains(id)
+            {
                 let details = [event.date.as_deref(), event.place.as_deref()]
                     .into_iter()
                     .flatten()
@@ -2693,6 +2770,22 @@ impl EchelonApp {
         std::fs::write(path, html).map_err(|e| format!("Cannot write report: {e}"))?;
         self.notice = format!("Exported family group sheet to {}.", path.display());
         Ok(())
+    }
+
+    /// Whether `id` should appear in a report when the "exclude people
+    /// without a recorded death date" privacy option is on: the report's own
+    /// focus person is always retained (the report is explicitly about
+    /// them), and so is anyone else with a recorded, non-blank death date.
+    /// When the option is off, everyone is retained.
+    fn report_person_is_retained(&self, people: &[Person], focus: &str, id: &str) -> bool {
+        if !self.report_exclude_undated_deaths || id == focus {
+            return true;
+        }
+        people
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.death_date.as_deref())
+            .is_some_and(|date| !date.trim().is_empty())
     }
 
     /// Appends "Events" and "Facts and claims" tables covering every id in
@@ -2841,8 +2934,9 @@ impl EchelonApp {
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| id.to_owned())
         };
-        let member_ids: std::collections::BTreeSet<String> =
+        let mut member_ids: std::collections::BTreeSet<String> =
             layout.nodes.iter().map(|n| n.id.clone()).collect();
+        member_ids.retain(|id| self.report_person_is_retained(&people, focus, id));
         let mut by_generation: std::collections::BTreeMap<i32, Vec<&echelon::tree::Node>> =
             std::collections::BTreeMap::new();
         for node in &layout.nodes {
@@ -2854,9 +2948,7 @@ impl EchelonApp {
         } else {
             ("Descendant report", "descendants")
         };
-        let mut html = format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title><style>body{{font:14px Georgia,serif;max-width:900px;margin:2rem auto;color:#222}}h1,h2{{font-family:Arial,sans-serif}}table{{width:100%;border-collapse:collapse;margin:1rem 0}}th,td{{border:1px solid #aaa;padding:.45rem;text-align:left;vertical-align:top}}th{{background:#eee}}.muted{{color:#555}}@media print{{body{{margin:0;max-width:none}}h2{{break-after:avoid}}tr{{break-inside:avoid}}}}</style></head><body>",
-        );
+        let mut html = report_html_head(title, self.report_page_size);
         html.push_str(&format!(
             "<h1>{}: {}</h1><p class=\"muted\">Prepared from the Echelon database · Person ID {} · {} recorded {}, not counting self</p>",
             xml_escape(title),
@@ -2867,12 +2959,11 @@ impl EchelonApp {
         ));
         for (distance, mut nodes) in by_generation {
             nodes.sort_by(|a, b| a.row.total_cmp(&b.row));
-            html.push_str(&format!(
-                "<h2>Generation {} — {}</h2><table><thead><tr><th>Person</th><th>Sex</th><th>Birth</th><th>Death</th><th>Connects through</th></tr></thead><tbody>",
-                distance + 1,
-                xml_escape(&Self::generation_label(distance, ascending))
-            ));
+            let mut rows = String::new();
             for node in nodes {
+                if !member_ids.contains(&node.id) {
+                    continue;
+                }
                 let Some(p) = people.iter().find(|p| p.id == node.id) else {
                     continue;
                 };
@@ -2891,7 +2982,7 @@ impl EchelonApp {
                     })
                     .collect::<Vec<_>>()
                     .join("; ");
-                html.push_str(&format!(
+                rows.push_str(&format!(
                     "<tr><td>{}</td><td>{}</td><td>{} · {}</td><td>{} · {}</td><td>{}</td></tr>",
                     xml_escape(&p.name),
                     xml_escape(p.sex.as_deref().unwrap_or("Not recorded")),
@@ -2902,6 +2993,15 @@ impl EchelonApp {
                     xml_escape(&through)
                 ));
             }
+            if rows.is_empty() {
+                continue;
+            }
+            html.push_str(&format!(
+                "<h2>Generation {} — {}</h2><table><thead><tr><th>Person</th><th>Sex</th><th>Birth</th><th>Death</th><th>Connects through</th></tr></thead><tbody>",
+                distance + 1,
+                xml_escape(&Self::generation_label(distance, ascending))
+            ));
+            html.push_str(&rows);
             html.push_str("</tbody></table>");
         }
         self.append_events_and_facts_html(&mut html, &member_ids, &people, &events, &sources)?;
@@ -2928,9 +3028,7 @@ impl EchelonApp {
             .load_collections()
             .map_err(|e| format!("Cannot load collections: {e}"))?;
         sources.sort_by(|a, b| a.title.cmp(&b.title));
-        let mut html = String::from(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Source list</title><style>body{font:14px Georgia,serif;max-width:900px;margin:2rem auto;color:#222}h1,h2{font-family:Arial,sans-serif}table{width:100%;border-collapse:collapse;margin:1rem 0}th,td{border:1px solid #aaa;padding:.45rem;text-align:left;vertical-align:top}th{background:#eee}.muted{color:#555}@media print{body{margin:0;max-width:none}h2{break-after:avoid}tr{break-inside:avoid}}</style></head><body>",
-        );
+        let mut html = report_html_head("Source list", self.report_page_size);
         html.push_str(&format!(
             "<h1>Source list</h1><p class=\"muted\">Prepared from the Echelon database · {} source{}</p><table><thead><tr><th>Title</th><th>Type and quality</th><th>Creator</th><th>Publication</th><th>Repository</th><th>Collection</th><th>Date</th><th>Detail</th></tr></thead><tbody>",
             sources.len(),
@@ -2979,6 +3077,23 @@ impl EchelonApp {
         focus: &str,
         layout: &echelon::tree::Layout,
     ) -> Result<(), String> {
+        let count = layout.nodes.len();
+        let (svg, _, _) = self.build_fan_tree_svg(focus, layout);
+        std::fs::write(path, svg).map_err(|error| format!("Cannot write SVG: {error}"))?;
+        self.notice = format!(
+            "Exported {count} family tree members to {}.",
+            path.display()
+        );
+        Ok(())
+    }
+
+    /// Builds the fan-chart tree view as an SVG document, returning it with
+    /// its logical pixel width and height.
+    fn build_fan_tree_svg(
+        &self,
+        focus: &str,
+        layout: &echelon::tree::Layout,
+    ) -> (String, f64, f64) {
         let max_generation = layout.nodes.iter().map(|node| -node.col).max().unwrap_or(0) as f64;
         let radius_step = 190.0;
         let radius = max_generation * radius_step;
@@ -3039,13 +3154,7 @@ impl EchelonApp {
             ));
         }
         svg.push_str("</svg>\n");
-        std::fs::write(path, svg).map_err(|error| format!("Cannot write SVG: {error}"))?;
-        self.notice = format!(
-            "Exported {} family tree members to {}.",
-            layout.nodes.len(),
-            path.display()
-        );
-        Ok(())
+        (svg, width, height)
     }
 
     fn tree_relationship_labels(
@@ -6561,6 +6670,7 @@ impl EchelonApp {
         let mut import_confirmed = false;
         let mut export_requested = false;
         let mut tree_export_requested = false;
+        let mut tree_export_png_requested = false;
         let mut report_export_requested = false;
         let mut recent_requested = None;
         let mut restore_requested = None;
@@ -6916,7 +7026,7 @@ impl EchelonApp {
                             });
                         }
                         PickerTab::ExportTree => {
-                            ui.label(egui::RichText::new("Save the selected person's four-generation ancestor and descendant chart as a scalable SVG image.").color(pal.muted));
+                            ui.label(egui::RichText::new("Save the selected person's four-generation ancestor and descendant chart as a scalable SVG image, or as a PNG picture.").color(pal.muted));
                             file_browser(
                                 ui, pal, &mut self.picker_dir, &mut self.picker_location,
                                 &mut self.picker_location_error, |_| false, "No subfolders here.",
@@ -6925,6 +7035,7 @@ impl EchelonApp {
                                 ui.add(egui::TextEdit::singleline(&mut self.tree_export_name)
                                     .hint_text("family-tree.svg").desired_width(260.0));
                                 if ui.button("Export SVG").clicked() { tree_export_requested = true; }
+                                if ui.button("Export PNG").clicked() { tree_export_png_requested = true; }
                             });
                         }
                         PickerTab::ExportReport => {
@@ -6941,6 +7052,18 @@ impl EchelonApp {
                             ui.label(egui::RichText::new(self.report_kind.description()).color(pal.muted));
                             if self.report_kind.needs_focus() && self.selected_id.is_none() {
                                 ui.colored_label(pal.accent_deep, "Select a person first to report on their lineage.");
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("Page size:");
+                                for size in [ReportPageSize::Letter, ReportPageSize::A4] {
+                                    ui.selectable_value(&mut self.report_page_size, size, size.label());
+                                }
+                            });
+                            if self.report_kind.needs_focus() {
+                                ui.checkbox(
+                                    &mut self.report_exclude_undated_deaths,
+                                    "Exclude people without a recorded death date (treat as possibly living)",
+                                );
                             }
                             file_browser(ui, pal, &mut self.picker_dir, &mut self.picker_location,
                                 &mut self.picker_location_error, |_| false, "No subfolders here.");
@@ -7011,7 +7134,7 @@ impl EchelonApp {
                 }
             }
         }
-        if tree_export_requested {
+        if tree_export_requested || tree_export_png_requested {
             let name = Path::new(self.tree_export_name.trim());
             if self.tree_export_name.trim().is_empty()
                 || name.components().count() != 1
@@ -7019,17 +7142,23 @@ impl EchelonApp {
             {
                 self.notice = "Use a filename with no folder separators for export.".into();
             } else {
-                let name = if name.extension().is_some() {
-                    name.to_path_buf()
+                let extension = if tree_export_png_requested {
+                    "png"
                 } else {
-                    name.with_extension("svg")
+                    "svg"
                 };
-                let target = self.picker_dir.join(name);
+                let target = self.picker_dir.join(name.with_extension(extension));
                 let result = self
                     .selected_id
                     .clone()
                     .ok_or_else(|| "Select a person before exporting a tree.".to_owned())
-                    .and_then(|focus| self.export_tree_svg(&target, &focus));
+                    .and_then(|focus| {
+                        if tree_export_png_requested {
+                            self.export_tree_png(&target, &focus)
+                        } else {
+                            self.export_tree_svg(&target, &focus)
+                        }
+                    });
                 match result {
                     Ok(()) => self.set_database_task(None),
                     Err(error) => self.notice = error,
@@ -9048,6 +9177,34 @@ fn xml_escape(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+/// Rasterizes an SVG document (as produced by the tree-chart export builders)
+/// to a PNG file at twice its logical size, for a crisp bitmap alongside the
+/// scalable SVG export.
+fn rasterize_svg_to_png(svg: &str, width: f64, height: f64, path: &Path) -> Result<(), String> {
+    let options = usvg::Options {
+        font_family: "sans-serif".to_owned(),
+        ..usvg::Options::default()
+    };
+    let font_resolver = usvg::FontdbResolver::system();
+    let resolvers = usvg::Resolvers {
+        font: &font_resolver,
+        ..usvg::Resolvers::default()
+    };
+    let tree = usvg::Tree::from_str(svg, &options, &resolvers)
+        .map_err(|error| format!("Cannot rasterize chart: {error}"))?;
+    let scale = 2.0_f32;
+    let pixel_width = ((width as f32) * scale).round().max(1.0) as u32;
+    let pixel_height = ((height as f32) * scale).round().max(1.0) as u32;
+    let mut pixmap = tiny_skia::Pixmap::new(pixel_width, pixel_height)
+        .ok_or("Chart is too large to render as an image.")?;
+    let transform = tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    pixmap
+        .save_png(path)
+        .map_err(|error| format!("Cannot write PNG: {error}"))?;
+    Ok(())
 }
 
 fn save_theme(path: &Path, name: &str) -> std::io::Result<()> {
@@ -12009,5 +12166,27 @@ mod tests {
         assert_eq!(app.people.len(), 1);
         let reopened = EchelonApp::open(&path);
         assert_eq!(reopened.people[0].name, "Ada Lovelace");
+    }
+
+    #[test]
+    fn rasterize_svg_to_png_writes_a_nonempty_png_with_rendered_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chart.png");
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"100\" viewBox=\"0 0 200 100\"><rect width=\"100%\" height=\"100%\" fill=\"#204060\"/><text x=\"10\" y=\"50\" font-family=\"sans-serif\" font-size=\"14\" fill=\"#ffffff\">Ada Lovelace</text></svg>";
+        rasterize_svg_to_png(svg, 200.0, 100.0, &path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.is_empty());
+        let pixmap = tiny_skia::Pixmap::decode_png(&bytes).expect("valid PNG");
+        // Twice the logical size.
+        assert_eq!(pixmap.width(), 400);
+        assert_eq!(pixmap.height(), 200);
+        // If text failed to render (missing font, parse error swallowed,
+        // etc.) the whole image would be a uniform fill color. A light-ish
+        // pixel proves the white text actually drew over the dark background.
+        let has_light_pixel = pixmap
+            .pixels()
+            .iter()
+            .any(|p| p.red() > 200 && p.green() > 200 && p.blue() > 200);
+        assert!(has_light_pixel, "expected rendered text, got a blank fill");
     }
 }
